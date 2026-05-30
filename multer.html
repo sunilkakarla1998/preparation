@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+        <html>
+        <head>
+            <title>Multipart Tester</title>
+            <style>
+                body { font-family: sans-serif; margin: 50px; background: #f0f2f5; }
+                .box { background: white; padding: 30px; border-radius: 8px; max-width: 400px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
+                input, button { display: block; width: 100%; margin: 15px 0; padding: 10px; box-sizing: border-box;}
+            </style>
+        </head>
+        <body>
+            <div class="box">
+                <h2>Upload Test (Multipart)</h2>
+
+                <!-- CRUCIAL: enctype must be multipart/form-data -->
+                <!-- <form action="/upload-profile" method="POST" enctype="multipart/form-data">
+                    <label>Your Name:</label>
+                    <input type="text" name="username" placeholder="Alex" required />
+                    
+                    <label>Select Document/Image:</label>
+                    <input type="file" name="avatar" required />
+                    
+                    <button type="submit">Submit Multipart Form</button>
+                </form> -->
+
+                <form action="http://localhost:3000/uploadFilwWithMulter" method="POST" enctype="multipart/form-data">
+                    <input type="input" placeholder="Enter name" required>
+                    <input type="file" name="avatar" placeholder="Add your file">
+                    <button type="submit" >Upload</button>
+                </form>
+
+                
+            </div>
+        </body>
+        </html>
+
