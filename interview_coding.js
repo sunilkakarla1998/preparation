@@ -1,8 +1,8 @@
 // // Find two numbers whose sum equals target.
 // // output should be 9 
 // 0(n)2 Quadratic time complexity solution 
-let arr = [1,2,11,7,15]; 
-let target = 9
+// let arr = [1,2,11,7,15]; 
+// let target = 9
 
 // for(var i=0; i<arr.length; i++){
 //     for(var j=i+1; j<arr.length; j++){
@@ -177,4 +177,195 @@ let target = 9
 // }
 
 // console.log("------", plusOne([1,2,3,9])); 
+
+// // Find First Non-Repeating Character
+
+// let str = "aabbcdde";
+
+// for(var i=0; i < str.length; i++){
+//     if(str[i] !== str[i+1]){
+//         console.log(str[i]);
+//         break; 
+//     }else{
+//         i++
+//     }
+// }; 
+
+// // Find Most Frequent Character
+
+// let x = "javascript"; 
+// let obj = {}; 
+
+// for(var i=0; i<x.length; i++){
+//     let ele = x[i]; 
+//     if(obj[ele]){
+//         obj[ele] += 1
+//     }else{
+//         obj[ele] = 1
+//     }
+// }
+
+// let [max, count] = [0,0]
+
+// for(var i in obj){
+//     if(obj[i] > count){
+//         count = obj[i]
+//         max = i
+//     }
+// }
+// console.log(count, max); 
+
+// // String Compression 
+// // "aabcccccaaa" → "a2b1c5a3"
+
+// let x = "a2b1c5a3"; 
+// let str = ""; 
+
+// for(var i=0; i<x.length; i++){
+//     str += x[i].repeat(x[i+1])
+// }
+
+// console.log(str); 
+
+// // Longest Common Prefix 
+// let x= ["flower","flow","flight"]; 
+
+// let maxLength = 0; 
+// for(var i=0; i<x.length; i++){
+//     if(maxLength < x[i].length){
+//         maxLength = x[i].length; 
+//     }
+// }
+
+// let comPrefix = ''; 
+
+// for(var i=0; i<maxLength; i++){
+//     if((x[0][i] === x[1][i]) && (x[0][i] === x[2][i])){
+//         comPrefix += x[0][i]
+//     }
+// }
+// console.log(comPrefix)
+
+// // Remove Consecutive Duplicates
+// let x = "aabbccdd"; 
+// let result = ''; 
+
+// for(var i=0; i<x.length; i++){
+//    if(x[i] !== x[i+1]){
+//         result += x[i]
+//    }
+// }
+
+// console.log(result); 
+
+// Longest Substring Without Repeating Characters ---- Need to understand 
+
+// ----------------------------- Arrays ---------------------------------
+// // // Find Largest Element
+// let x = [5, 2, 9, 1]; 
+
+// let big = 0; 
+// let second = 0 // second larges element 
+// for(var i=0; i<x.length; i++){
+//     if(x[i] > big){
+//         if(big !== 0){
+//             second = big
+//         }
+//         big = x[i]
+//     }
+// }
+// console.log(big, second);
+
+// // Remove adjacent consecutive duplicates
+
+// let x = "abcdeedcbazkz"; 
+// let res = []
+
+// for(var i=0; i<x.length; i++){
+//     let las_ele = res[res.length - 1]
+//     if(res.length > 0 && las_ele === x[i]){
+//         res.pop()
+//     }else{
+//         res.push(x[i])
+//     }
+// }
+// res = res.join('');
+
+// console.log(res); 
+
+// // Best selling price : 
+// let prices = [7,1,5,3,6,4];
+
+// let curMin = prices[0]; 
+// let curMax = 0; 
+
+// for(var i=0; i<prices.length; i++){
+    
+//     curMin = Math.min(prices[i], curMin);
+//     curMax = Math.max(curMax, prices[i] - curMin); 
+// }
+
+// console.log(curMax)
+
+// // Valid paranthesis : 
+
+// // Example usage:
+// const isValid = (paranthesis) => {
+//     let expectedPara = {
+//         "{": "}", 
+//         "[": "]", 
+//         "(": ")"
+//     }; 
+//     let stack =[]
+
+//     for(var i=0;i<paranthesis.length; i++){
+//         let ele = paranthesis[i]; 
+//         if(expectedPara[ele]){
+//             stack.push(expectedPara[ele])
+//         }else{
+//             if(stack.pop() !== ele){
+//                 return false
+//             }
+//         }
+//     };
+//     return true; 
+// };
+
+
+// console.log(isValid("{[()]}")); // Output: true
+// // console.log(isValid("{[(])}")); // Output: false
+
+// // Merge Two sorted arrays : 
+
+// let [x, y] = [[1,3,5], [2,4,6]];
+
+// console.log(x, y); 
+
+// let i=0; 
+// let j=0; 
+// let result =[]
+
+// while(i< x.length && j<y.length){
+//     if(x[i] < y[j]){
+//         result.push(x[i])
+//         i++
+//     }else{
+//         result.push(y[j])
+//         j++
+//     }
+// }
+
+// while(i< x.length){
+//     result.push(x[i])
+//     i++
+// }
+
+// while(j< y.length){
+//     result.push(y[j])
+//     j++
+// }
+
+// console.log(result); 
+
+
 

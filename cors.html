@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CORS Configuration Tester</title>
+    <style>
+        body { font-family: sans-serif; margin: 30px; background: #f4f4f9; color: #333; }
+        .container { max-width: 600px; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+        button { background: #007bff; color: white; border: none; padding: 10px 15px; border-radius: 4px; cursor: pointer; font-size: 16px; }
+        button:hover { background: #0056b3; }
+        .box { margin-top: 20px; padding: 15px; border-radius: 4px; border: 1px solid #ccc; white-space: pre-wrap; font-family: monospace; }
+        .success { background: #e2f0d9; border-color: #b5d99c; color: #385723; }
+        .error { background: #fce4d6; border-color: #f4b183; color: #c65911; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>CORS Tester App</h2>
+    <p>Triggering endpoint: <strong>http://localhost:5000/api/data</strong></p>
+    
+    <button onclick="testCorsEndpoint()">Trigger Request</button>
+
+    <h3>Browser Console / Response Log:</h3>
+    <div id="output" class="box">Click the button to fire the request...</div>
+</div>
+
+<script>
+async function testCorsEndpoint() {
+    const outputDiv = document.getElementById('output');
+    outputDiv.className = "box";
+    outputDiv.innerText = "Sending request...";
+
+    const targetUrl = 'http://localhost:3000/';
+
+    try {
+        const response = await fetch(targetUrl, {
+            // 1. TESTING METHOD: Change this to test your allowedMethods configuration (e.g., 'POST', 'PUT', 'DELETE')
+            method: 'POST', 
+            
+            // 2. TESTING HEADERS: Sending a custom header triggers a pre-flight OPTIONS check
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer test-token-123'
+            },
+            
+            // 3. TESTING CREDENTIALS: Set to 'include' to verify your credentials:true settings
+            credentials: 'include', 
+
+            body: JSON.stringify({ test: "payload data" })
+        });
+
+        // If the browser lets us read the response, CORS passed successfully!
+        const data = await response.json();
+        console.log("data : ", data); 
+
+        outputDiv.classList.add('success');
+        outputDiv.innerText = `✅ CORS SUCCESS!\n\nStatus: ${response.status}\nResponse Payload:\n${JSON.stringify(data, null, 2)}`;
+        
+    } catch (error) {
+        // If CORS rules block the request, the browser intercepts it and drops it straight here
+        outputDiv.classList.add('error');
+        outputDiv.innerText = `❌ CORS BLOCKED BY BROWSER!\n\nError Message: ${error.message}\n\nCheck your browser's Developer Tools Console (F12) to see the exact structural reason for the failure.`;
+    }
+}
+</script>
+
+</body>
+</html>
