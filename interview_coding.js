@@ -67,7 +67,6 @@
 //     return sortedArray; 
 // }; 
 
-
 // const fun = (left, right) => {
 //     let sArray = sortArray(x); 
 //     
@@ -121,7 +120,6 @@
 //         console.log("Missing number is ", x[i]+1)
 //     }
 // }
-
 
 // //Find Maximum Consecutive Ones : 
 // let x = [1,1,0,1,1,1]; 
