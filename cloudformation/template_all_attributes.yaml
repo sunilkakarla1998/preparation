@@ -1,0 +1,32 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+
+Mappings:
+  BucketNames:
+    dev:
+      Name: my-dev-bucket
+    prod:
+      Name: my-prod-bucket
+
+Conditions:
+  IsProd: !Equals
+    - !Ref Environment
+    - prod
+
+Resources:
+  MyBucket:
+    Type: AWS::S3::Bucket
+    Condition: IsProd
+    Properties:
+      BucketName: !FindInMap
+        - BucketNames
+        - !Ref Environment
+        - Name
+
+Outputs:
+  BucketName:
+    Value: !Ref MyBucket

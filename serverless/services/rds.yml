@@ -1,0 +1,341 @@
+# ==============================================================
+# rds.yml — AWS RDS: Aurora Serverless v2, RDS Proxy, Subnet Groups
+# ==============================================================
+# RDS = Relational Database Service — managed SQL databases.
+#
+# ENGINE OPTIONS:
+#   Aurora MySQL       — MySQL-compatible; 5x faster than standard MySQL
+#   Aurora PostgreSQL  — PostgreSQL-compatible; 3x faster than standard PG
+#   MySQL              — standard MySQL on managed infrastructure
+#   PostgreSQL         — standard PostgreSQL
+#   MariaDB, Oracle, SQL Server
+#
+# Aurora Serverless v2 — auto-scales instantly from 0.5 ACUs to 128 ACUs
+#   1 ACU ≈ 2 GB RAM + proportional CPU
+#   Scales per-second; ideal for variable/unpredictable load
+#
+# RDS Proxy — connection pooler that sits between Lambda and RDS
+#   Solves the "Lambda connection exhaustion" problem (Lambda creates
+#   new DB connections per invocation — Proxy reuses them).
+#   Required for Lambda-to-RDS at any meaningful scale.
+#
+# Deploy:  serverless deploy --config services/rds.yml
+# ==============================================================
+
+service: rds-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+
+  # VPC is REQUIRED for Lambda → RDS connectivity
+  vpc:
+    securityGroupIds:
+      - !Ref LambdaSecurityGroup
+    subnetIds:
+      - !Ref PrivateSubnet1
+      - !Ref PrivateSubnet2
+
+  iam:
+    role:
+      statements:
+        # Allow Lambda to authenticate to RDS Proxy via IAM
+        - Effect: Allow
+          Action:
+            - rds-db:connect
+          Resource:
+            - !Sub "arn:aws:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${RDSProxy}/lambda_user"
+        # Allow Lambda to read DB password from Secrets Manager
+        - Effect: Allow
+          Action:
+            - secretsmanager:GetSecretValue
+          Resource:
+            - !Ref DBSecret
+
+functions:
+  dbHandler:
+    handler: src/handlers/db.handler
+    environment:
+      DB_PROXY_ENDPOINT: !GetAtt RDSProxy.Endpoint
+      DB_SECRET_ARN: !Ref DBSecret
+      DB_NAME: myapp
+
+resources:
+  Resources:
+
+    # ================================================================
+    #  VPC NETWORKING
+    # ================================================================
+    VPC:
+      Type: AWS::EC2::VPC
+      Properties:
+        CidrBlock: 10.0.0.0/16
+        EnableDnsHostnames: true
+        EnableDnsSupport: true
+        Tags:
+          - Key: Name
+            Value: ${self:service}-vpc-${self:provider.stage}
+
+    PrivateSubnet1:
+      Type: AWS::EC2::Subnet
+      Properties:
+        VpcId: !Ref VPC
+        CidrBlock: 10.0.1.0/24
+        AvailabilityZone: !Select [0, !GetAZs ""]
+        Tags:
+          - Key: Name
+            Value: private-subnet-1
+
+    PrivateSubnet2:
+      Type: AWS::EC2::Subnet
+      Properties:
+        VpcId: !Ref VPC
+        CidrBlock: 10.0.2.0/24
+        AvailabilityZone: !Select [1, !GetAZs ""]
+        Tags:
+          - Key: Name
+            Value: private-subnet-2
+
+    # Lambda security group — outbound to RDS
+    LambdaSecurityGroup:
+      Type: AWS::EC2::SecurityGroup
+      Properties:
+        GroupDescription: Lambda → RDS Proxy
+        VpcId: !Ref VPC
+        SecurityGroupEgress:
+          - IpProtocol: tcp
+            FromPort: 5432            # PostgreSQL; use 3306 for MySQL
+            ToPort: 5432
+            DestinationSecurityGroupId: !Ref RDSSecurityGroup
+
+    # RDS security group — allow inbound from Lambda
+    RDSSecurityGroup:
+      Type: AWS::EC2::SecurityGroup
+      Properties:
+        GroupDescription: RDS inbound from Lambda
+        VpcId: !Ref VPC
+        SecurityGroupIngress:
+          - IpProtocol: tcp
+            FromPort: 5432
+            ToPort: 5432
+            SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+    # ================================================================
+    #  SECRETS MANAGER — store DB credentials
+    # ================================================================
+    DBSecret:
+      Type: AWS::SecretsManager::Secret
+      Properties:
+        Name: /myapp/${self:provider.stage}/db-credentials
+        Description: Aurora PostgreSQL master credentials
+        # GenerateSecretString auto-generates a secure password
+        GenerateSecretString:
+          SecretStringTemplate: '{"username": "postgres"}'
+          GenerateStringKey: password
+          PasswordLength: 32
+          ExcludeCharacters: '"@/\\'
+
+    # ================================================================
+    #  DB SUBNET GROUP — tells RDS which subnets to use
+    # ================================================================
+    DBSubnetGroup:
+      Type: AWS::RDS::DBSubnetGroup
+      Properties:
+        DBSubnetGroupDescription: Aurora subnet group
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+        Tags:
+          - Key: Environment
+            Value: ${self:provider.stage}
+
+    # ================================================================
+    #  DB PARAMETER GROUP — fine-tune DB engine settings
+    # ================================================================
+    DBClusterParameterGroup:
+      Type: AWS::RDS::DBClusterParameterGroup
+      Properties:
+        Description: Aurora PostgreSQL 15 parameter group
+        Family: aurora-postgresql15      # aurora-mysql8.0 | aurora-postgresql15
+        Parameters:
+          # PostgreSQL parameters
+          log_min_duration_statement: "1000"  # log queries > 1 second
+          max_connections: "1000"
+          shared_preload_libraries: pg_stat_statements
+          # For MySQL: slow_query_log: "1", long_query_time: "1"
+
+    # ================================================================
+    #  AURORA SERVERLESS V2 CLUSTER
+    # ================================================================
+    AuroraCluster:
+      Type: AWS::RDS::DBCluster
+      DeletionPolicy: Snapshot          # Snapshot | Retain | Delete
+      UpdateReplacePolicy: Snapshot
+      Properties:
+        DBClusterIdentifier: ${self:service}-${self:provider.stage}
+
+        # ── Engine ────────────────────────────────────────────────
+        Engine: aurora-postgresql        # aurora-mysql | aurora-postgresql
+        EngineVersion: "15.4"            # check AWS docs for latest supported version
+        EngineMode: provisioned          # provisioned = Serverless v2 (not 'serverless')
+                                         # serverless = Serverless v1 (legacy)
+
+        # ── Serverless v2 scaling config ──────────────────────────
+        # Min 0.5 ACU allows near-zero cost when idle.
+        # Max 128 ACU = ~256 GB RAM (enterprise workload).
+        ServerlessV2ScalingConfiguration:
+          MinCapacity: 0.5              # 0.5–128 ACUs
+          MaxCapacity: 16              # adjust for your workload
+
+        # ── Credentials ───────────────────────────────────────────
+        MasterUsername: !Sub "{{resolve:secretsmanager:${DBSecret}:SecretString:username}}"
+        MasterUserPassword: !Sub "{{resolve:secretsmanager:${DBSecret}:SecretString:password}}"
+        ManageMasterUserPassword: false  # true = Cognito manages rotation automatically
+
+        # ── Network ───────────────────────────────────────────────
+        DBSubnetGroupName: !Ref DBSubnetGroup
+        VpcSecurityGroupIds:
+          - !Ref RDSSecurityGroup
+
+        # ── Database settings ─────────────────────────────────────
+        DatabaseName: myapp
+        Port: 5432                      # PostgreSQL default; MySQL = 3306
+        DBClusterParameterGroupName: !Ref DBClusterParameterGroup
+
+        # ── Backups ───────────────────────────────────────────────
+        BackupRetentionPeriod: 7        # 1–35 days; 0 = disable automated backups
+        PreferredBackupWindow: "02:00-03:00"         # UTC
+        PreferredMaintenanceWindow: "sun:04:00-sun:05:00"
+
+        # ── High Availability ─────────────────────────────────────
+        StorageEncrypted: true          # encrypt storage with KMS
+        # KmsKeyId: alias/my-key        # custom KMS key
+
+        # ── Point-in-Time Recovery ────────────────────────────────
+        EnableCloudwatchLogsExports:
+          - postgresql                  # publish DB logs to CloudWatch
+          # - audit                     # MySQL audit logs
+          # - error
+          # - slowquery
+
+        # ── Deletion protection ───────────────────────────────────
+        DeletionProtection: false       # true in production!
+
+        # ── IAM Auth ─────────────────────────────────────────────
+        EnableIAMDatabaseAuthentication: true  # allows IAM-based DB login (no password)
+
+        Tags:
+          - Key: Environment
+            Value: ${self:provider.stage}
+
+    # ================================================================
+    #  AURORA INSTANCE (Serverless v2 requires at least one instance)
+    # ================================================================
+    AuroraInstance:
+      Type: AWS::RDS::DBInstance
+      Properties:
+        DBClusterIdentifier: !Ref AuroraCluster
+        DBInstanceClass: db.serverless  # db.serverless = Serverless v2 instance class
+        Engine: aurora-postgresql
+        PubliclyAccessible: false       # always false for security
+        # For a read replica: add a second instance with the same class
+        # MultiAZ is handled at cluster level for Aurora
+
+    # ================================================================
+    #  RDS PROXY — connection pooling for Lambda
+    # ================================================================
+    RDSProxy:
+      Type: AWS::RDS::DBProxy
+      Properties:
+        DBProxyName: ${self:service}-proxy-${self:provider.stage}
+        EngineFamily: POSTGRESQL       # MYSQL | POSTGRESQL
+        RoleArn: !GetAtt RDSProxyRole.Arn
+
+        # Proxy authenticates to RDS using Secrets Manager credentials
+        Auth:
+          - AuthScheme: SECRETS
+            SecretArn: !Ref DBSecret
+            IAMAuth: REQUIRED          # REQUIRED = Lambda must use IAM auth to connect to Proxy
+                                       # DISABLED  = proxy uses username/password only
+
+        VpcSubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+        VpcSecurityGroupIds:
+          - !Ref RDSSecurityGroup
+
+        RequireTLS: true               # enforce TLS connections
+        IdleClientTimeout: 1800        # disconnect idle clients after 30 min
+        # MaxConnectionsPercent: 100   # % of max DB connections the proxy can use
+        # MaxIdleConnectionsPercent: 50
+
+        DebugLogging: false            # true = verbose logging (dev only, extra cost)
+
+    # ── Proxy target group (connects proxy → cluster) ─────────────
+    RDSProxyTargetGroup:
+      Type: AWS::RDS::DBProxyTargetGroup
+      Properties:
+        DBProxyName: !Ref RDSProxy
+        TargetGroupName: default
+        DBClusterIdentifiers:
+          - !Ref AuroraCluster
+        ConnectionPoolConfigurationInfo:
+          MaxConnectionsPercent: 100
+          MaxIdleConnectionsPercent: 50
+          ConnectionBorrowTimeout: 120   # seconds to wait for a connection from pool
+          # SessionPinningFilters:
+          #   - EXCLUDE_VARIABLE_SETS   # don't pin sessions on SET variable commands
+
+    # ── IAM role for RDS Proxy ────────────────────────────────────
+    RDSProxyRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: rds.amazonaws.com
+              Action: sts:AssumeRole
+        Policies:
+          - PolicyName: RDSProxySecrets
+            PolicyDocument:
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref DBSecret
+
+    # ================================================================
+    #  SECRETS ROTATION (auto-rotate DB password)
+    # ================================================================
+    DBSecretRotationSchedule:
+      Type: AWS::SecretsManager::RotationSchedule
+      DependsOn: AuroraCluster
+      Properties:
+        SecretId: !Ref DBSecret
+        HostedRotationLambda:
+          RotationType: PostgreSQLSingleUser    # PostgreSQLSingleUser | MySQLSingleUser | etc.
+          RotationLambdaName: rotate-${self:service}-${self:provider.stage}
+          VpcSecurityGroupIds: !Ref RDSSecurityGroup
+          VpcSubnetIds: !Join [",", [!Ref PrivateSubnet1, !Ref PrivateSubnet2]]
+        RotationRules:
+          Duration: 2h
+          ScheduleExpression: "rate(30 days)"  # rotate every 30 days
+
+  Outputs:
+    ClusterEndpoint:
+      Value: !GetAtt AuroraCluster.Endpoint.Address
+      Export:
+        Name: ${self:service}-${self:provider.stage}-ClusterEndpoint
+    ProxyEndpoint:
+      Value: !GetAtt RDSProxy.Endpoint
+      Export:
+        Name: ${self:service}-${self:provider.stage}-ProxyEndpoint
+    DBSecretArn:
+      Value: !Ref DBSecret
+      Export:
+        Name: ${self:service}-${self:provider.stage}-DBSecretArn

@@ -1,0 +1,346 @@
+# ==============================================================
+# s3.yml — AWS S3: Buckets, events, lifecycle, CORS, versioning
+# ==============================================================
+# S3 (Simple Storage Service) — object storage for any file type.
+#
+# USE CASES:
+#   Static website hosting     — serve HTML/CSS/JS directly
+#   File uploads               — store user-uploaded files
+#   Lambda triggers            — process files on upload
+#   Data lake / log archive    — store CloudWatch / ALB / CloudFront logs
+#   Presigned URLs             — grant temporary access without credentials
+#   Cross-account replication  — disaster recovery, compliance
+#
+# Deploy:  serverless deploy --config services/s3.yml
+# ==============================================================
+
+service: s3-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - s3:GetObject
+            - s3:PutObject
+            - s3:DeleteObject
+            - s3:GetObjectAcl
+            - s3:PutObjectAcl
+            - s3:ListBucket
+            - s3:GetBucketLocation
+            - s3:PutBucketNotification
+          Resource:
+            - !GetAtt UploadsBucket.Arn
+            - !Sub "${UploadsBucket.Arn}/*"
+
+functions:
+
+  # ── Triggered on every new object upload ──────────────────
+  processUpload:
+    handler: src/handlers/s3.process
+    events:
+      - s3:
+          bucket: !Ref UploadsBucket
+          # Trigger on object creation
+          event: s3:ObjectCreated:*
+          # s3:ObjectCreated:Put            — via PUT
+          # s3:ObjectCreated:Post           — via POST (form upload)
+          # s3:ObjectCreated:Copy           — on copy
+          # s3:ObjectCreated:CompleteMultipartUpload — large files
+          # s3:ObjectRemoved:*              — any delete
+          # s3:ObjectRemoved:Delete         — delete specific version
+          # s3:ObjectRestore:Post           — Glacier restore initiated
+          # s3:ObjectRestore:Completed      — Glacier restore complete
+          # s3:ReducedRedundancyLostObject  — data loss notification
+          rules:
+            - prefix: uploads/        # only objects inside uploads/ folder
+            - suffix: .jpg            # and only .jpg files
+          existing: true              # true = bucket already exists (not created by this stack)
+
+  # ── Triggered only on PDF uploads ─────────────────────────
+  processPDF:
+    handler: src/handlers/pdf.process
+    events:
+      - s3:
+          bucket: !Ref UploadsBucket
+          event: s3:ObjectCreated:*
+          rules:
+            - prefix: documents/
+            - suffix: .pdf
+
+  # ── Triggered on object deletion ──────────────────────────
+  onDelete:
+    handler: src/handlers/s3-delete.process
+    events:
+      - s3:
+          bucket: !Ref UploadsBucket
+          event: s3:ObjectRemoved:*
+
+  # ── Generate presigned URL ─────────────────────────────────
+  generatePresignedUrl:
+    handler: src/handlers/presign.handler
+
+resources:
+  Resources:
+
+    # ================================================================
+    #  BUCKET 1 — Private uploads bucket (most common setup)
+    # ================================================================
+    UploadsBucket:
+      Type: AWS::S3::Bucket
+      DeletionPolicy: Retain        # Retain | Delete (Delete empties bucket first — use with care)
+      Properties:
+        BucketName: my-uploads-${self:provider.stage}-${AWS::AccountId}
+        # ^ Including AccountId ensures globally unique name
+
+        # ── Access control ───────────────────────────────────────
+        # ACLs are disabled by default (AWS best practice since Apr 2023)
+        # Use bucket policies + IAM instead
+        OwnershipControls:
+          Rules:
+            - ObjectOwnership: BucketOwnerEnforced  # disables ACLs (recommended)
+              # BucketOwnerEnforced — all objects owned by bucket owner, ACLs disabled
+              # BucketOwnerPreferred — new objects with ACL "bucket-owner-full-control" owned by bucket owner
+              # ObjectWriter — uploader owns the object (legacy)
+
+        # ── Block public access (keep all 4 enabled for private buckets) ──
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          IgnorePublicAcls: true
+          BlockPublicPolicy: true
+          RestrictPublicBuckets: true
+
+        # ── Versioning ───────────────────────────────────────────
+        # Retains every version of every object.
+        # Required for cross-region replication and MFA delete.
+        VersioningConfiguration:
+          Status: Enabled           # Enabled | Suspended
+
+        # ── Server-Side Encryption (SSE) ─────────────────────────
+        # Encrypts all objects at rest automatically.
+        BucketEncryption:
+          ServerSideEncryptionConfiguration:
+            - ServerSideEncryptionByDefault:
+                SSEAlgorithm: aws:kms         # aws:kms | AES256
+                KMSMasterKeyID: alias/aws/s3  # use default S3 KMS key
+              BucketKeyEnabled: true          # reduces KMS API call cost (~99%)
+
+        # ── CORS — required for browser direct uploads ────────────
+        CorsConfiguration:
+          CorsRules:
+            - AllowedOrigins:
+                - https://myapp.com
+                - https://dev.myapp.com
+              AllowedMethods:
+                - GET
+                - PUT
+                - POST
+                - DELETE
+                - HEAD
+              AllowedHeaders:
+                - "*"               # allow all request headers
+              ExposedHeaders:       # headers the browser can access
+                - ETag
+                - x-amz-server-side-encryption
+                - x-amz-request-id
+              MaxAge: 3600          # preflight cache TTL in seconds
+              # Id: my-cors-rule    # optional rule ID
+
+        # ── Lifecycle rules ──────────────────────────────────────
+        # Automatically transition or delete objects based on age.
+        LifecycleConfiguration:
+          Rules:
+            # Rule 1: Archive raw uploads after 30 days, delete after 365
+            - Id: archive-old-uploads
+              Status: Enabled
+              Prefix: uploads/                 # apply only to uploads/ prefix
+              Transitions:
+                - StorageClass: STANDARD_IA    # Infrequent Access (30 days min)
+                  TransitionInDays: 30
+                  # STANDARD_IA  — infrequently accessed but rapid retrieval needed
+                - StorageClass: GLACIER_IR     # Glacier Instant Retrieval
+                  TransitionInDays: 90
+                  # GLACIER_IR   — archive with millisecond retrieval (cheaper than IA)
+                - StorageClass: GLACIER        # Glacier Flexible Retrieval (minutes–hours)
+                  TransitionInDays: 180
+                - StorageClass: DEEP_ARCHIVE   # cheapest; 12-hour retrieval
+                  TransitionInDays: 365
+              ExpirationInDays: 730            # delete after 2 years
+
+            # Rule 2: Delete incomplete multipart uploads older than 7 days
+            - Id: cleanup-multipart
+              Status: Enabled
+              AbortIncompleteMultipartUpload:
+                DaysAfterInitiation: 7
+
+            # Rule 3: Clean up old non-current (versioned) objects
+            - Id: expire-old-versions
+              Status: Enabled
+              NoncurrentVersionTransitions:
+                - StorageClass: GLACIER
+                  NoncurrentDays: 30
+              NoncurrentVersionExpiration:
+                NoncurrentDays: 90
+
+        # ── Intelligent-Tiering ───────────────────────────────────
+        # Automatically moves objects between access tiers (no retrieval fee)
+        IntelligentTieringConfigurations:
+          - Id: auto-tier
+            Status: Enabled
+            Tierings:
+              - AccessTier: ARCHIVE_ACCESS     # after 90 days of no access
+                Days: 90
+              - AccessTier: DEEP_ARCHIVE_ACCESS # after 180 days
+                Days: 180
+
+        # ── Event Notifications ──────────────────────────────────
+        # Uncomment if not using Serverless Framework's built-in s3: event.
+        # NotificationConfiguration:
+        #   LambdaConfigurations:
+        #     - Event: s3:ObjectCreated:*
+        #       Filter:
+        #         S3Key:
+        #           Rules:
+        #             - Name: prefix
+        #               Value: uploads/
+        #       Function: !GetAtt ProcessUploadLambdaFunction.Arn
+        #   QueueConfigurations:
+        #     - Event: s3:ObjectCreated:*
+        #       Queue: !GetAtt UploadQueue.Arn
+        #   TopicConfigurations:
+        #     - Event: s3:ObjectRemoved:*
+        #       Topic: !Ref UploadsTopic
+
+        # ── Object Lock (WORM — Write Once Read Many) ─────────────
+        # Prevents objects from being deleted/overwritten for a set period.
+        # Must be enabled at bucket creation; cannot be disabled.
+        # ObjectLockEnabled: true
+        # ObjectLockConfiguration:
+        #   ObjectLockEnabled: Enabled
+        #   Rule:
+        #     DefaultRetention:
+        #       Mode: COMPLIANCE    # COMPLIANCE = nobody can delete; GOVERNANCE = admins can
+        #       Days: 365
+
+        # ── Request Metrics & Analytics ──────────────────────────
+        MetricsConfigurations:
+          - Id: all-objects          # enables detailed S3 request metrics in CloudWatch
+            # Prefix: uploads/       # scope to prefix
+
+        # ── S3 Inventory ─────────────────────────────────────────
+        # Daily/weekly CSV/ORC/Parquet report of all objects + metadata
+        # InventoryConfigurations:
+        #   - Id: daily-inventory
+        #     Enabled: true
+        #     IncludedObjectVersions: All   # All | Current
+        #     ScheduleFrequency: Daily      # Daily | Weekly
+        #     Destination:
+        #       BucketDestination:
+        #         BucketArn: !GetAtt InventoryBucket.Arn
+        #         Format: CSV               # CSV | ORC | Parquet
+
+        Tags:
+          - Key: Environment
+            Value: ${self:provider.stage}
+          - Key: Project
+            Value: ${self:service}
+
+    # ── Bucket Policy — enforce HTTPS-only access ──────────────
+    UploadsBucketPolicy:
+      Type: AWS::S3::BucketPolicy
+      Properties:
+        Bucket: !Ref UploadsBucket
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            # Deny all HTTP (non-TLS) requests
+            - Sid: DenyHTTP
+              Effect: Deny
+              Principal: "*"
+              Action: s3:*
+              Resource:
+                - !GetAtt UploadsBucket.Arn
+                - !Sub "${UploadsBucket.Arn}/*"
+              Condition:
+                Bool:
+                  aws:SecureTransport: false
+
+            # Allow Lambda role to read/write
+            - Sid: AllowLambdaAccess
+              Effect: Allow
+              Principal:
+                AWS: !Sub "arn:aws:iam::${AWS::AccountId}:role/${self:service}-${self:provider.stage}-ap-south-1-lambdaRole"
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+              Resource:
+                - !Sub "${UploadsBucket.Arn}/*"
+
+    # ================================================================
+    #  BUCKET 2 — Static website hosting
+    # ================================================================
+    WebsiteBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: my-website-${self:provider.stage}
+        WebsiteConfiguration:
+          IndexDocument: index.html
+          ErrorDocument: 404.html
+          # RoutingRules:            # redirect rules
+          #   - RedirectRule:
+          #       HostName: www.myapp.com
+          #       Protocol: https
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: false
+          IgnorePublicAcls: false
+          BlockPublicPolicy: false   # must be false for public website policy
+          RestrictPublicBuckets: false
+
+    WebsiteBucketPolicy:
+      Type: AWS::S3::BucketPolicy
+      Properties:
+        Bucket: !Ref WebsiteBucket
+        PolicyDocument:
+          Statement:
+            - Effect: Allow
+              Principal: "*"
+              Action: s3:GetObject
+              Resource: !Sub "${WebsiteBucket.Arn}/*"
+
+    # ================================================================
+    #  BUCKET 3 — Logs bucket (receives ALB / CloudFront / S3 logs)
+    # ================================================================
+    LogsBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: my-logs-${self:provider.stage}-${AWS::AccountId}
+        LifecycleConfiguration:
+          Rules:
+            - Id: expire-logs
+              Status: Enabled
+              ExpirationInDays: 90
+        BucketEncryption:
+          ServerSideEncryptionConfiguration:
+            - ServerSideEncryptionByDefault:
+                SSEAlgorithm: AES256
+
+  Outputs:
+    UploadsBucketName:
+      Value: !Ref UploadsBucket
+      Export:
+        Name: ${self:service}-${self:provider.stage}-UploadsBucket
+    UploadsBucketArn:
+      Value: !GetAtt UploadsBucket.Arn
+      Export:
+        Name: ${self:service}-${self:provider.stage}-UploadsBucketArn
+    WebsiteUrl:
+      Value: !GetAtt WebsiteBucket.WebsiteURL
+      Export:
+        Name: ${self:service}-${self:provider.stage}-WebsiteUrl

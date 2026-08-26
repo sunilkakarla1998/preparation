@@ -1,0 +1,396 @@
+# ==============================================================
+# stepfunctions.yml — AWS Step Functions: State Machines
+# ==============================================================
+# Step Functions orchestrates multi-step workflows as state machines.
+#
+# USE CASES:
+#   Order processing pipeline     — place → validate → charge → fulfil
+#   ETL pipelines                 — extract → transform → load
+#   Human approval workflows      — wait for manual approval step
+#   Error handling & retry logic  — built-in retry/catch per state
+#   Parallel processing           — fan-out/fan-in multiple Lambdas
+#   Long-running workflows        — up to 1 year execution time
+#
+# WORKFLOW TYPES:
+#   Standard — exactly-once; 1-year max; full history; ~$0.025/1000 transitions
+#   Express  — at-least-once; 5-min max; CloudWatch logs; much cheaper for high volume
+#
+# Deploy:  serverless deploy --config services/stepfunctions.yml
+# Requires plugin: serverless-step-functions
+#   npm install --save-dev serverless-step-functions
+# ==============================================================
+
+service: stepfunctions-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - states:StartExecution
+            - states:DescribeExecution
+            - states:StopExecution
+            - states:GetExecutionHistory
+          Resource:
+            - !Ref OrderStateMachine
+
+functions:
+
+  # ── Lambda tasks used by the state machine ────────────────
+  validateOrder:
+    handler: src/tasks/validate.handler
+
+  chargePayment:
+    handler: src/tasks/payment.handler
+
+  fulfillOrder:
+    handler: src/tasks/fulfill.handler
+
+  sendNotification:
+    handler: src/tasks/notify.handler
+
+  compensateOrder:
+    handler: src/tasks/compensate.handler
+
+  startWorkflow:
+    handler: src/handlers/workflow.start
+    environment:
+      STATE_MACHINE_ARN: !Ref OrderStateMachine
+
+# ----------------------------------------------------------
+# STEP FUNCTIONS (serverless-step-functions plugin)
+# ----------------------------------------------------------
+stepFunctions:
+  stateMachines:
+
+    # ================================================================
+    #  STATE MACHINE 1 — Order Processing (Standard Workflow)
+    # ================================================================
+    orderProcessing:
+      id: OrderStateMachine
+      name: order-processing-${self:provider.stage}
+      type: STANDARD                   # STANDARD | EXPRESS
+
+      # ── Logging ──────────────────────────────────────────────────
+      logging:
+        level: ALL                     # OFF | ERROR | FATAL | ALL
+        includeExecutionData: true     # include input/output in logs
+        destinations:
+          - cloudWatchLogsLogGroup:
+              logGroupArn: !GetAtt OrderStateMachineLogGroup.Arn
+
+      # ── X-Ray tracing ────────────────────────────────────────────
+      tracingConfig:
+        enabled: true
+
+      # ── Events that trigger this state machine ───────────────────
+      events:
+        # API Gateway → Step Functions (HTTP API)
+        - http:
+            path: /orders
+            method: POST
+        # EventBridge schedule
+        - schedule:
+            rate: rate(1 hour)
+            input:
+              action: hourly-reconciliation
+
+      # ── IAM role ─────────────────────────────────────────────────
+      role:
+        Fn::GetAtt: [StepFunctionsRole, Arn]
+
+      # ================================================================
+      #  AMAZON STATES LANGUAGE (ASL) — the state machine definition
+      # ================================================================
+      definition:
+        Comment: "Order processing workflow with error handling and parallel steps"
+        StartAt: ValidateOrder
+
+        States:
+
+          # ── Task state — invoke Lambda ──────────────────────────
+          ValidateOrder:
+            Type: Task
+            Resource: !GetAtt ValidateOrderLambdaFunction.Arn
+            # Parameters override the input passed to the Lambda
+            Parameters:
+              orderId.$: "$.orderId"       # .$ = runtime value from input
+              userId.$: "$.userId"
+              action: validate             # static value
+            # ResultPath: where to merge the Lambda result in the state data
+            # "$.validation" → merge result under "validation" key
+            # "$" → replace entire input with Lambda result
+            # null → discard Lambda result, pass original input forward
+            ResultPath: "$.validation"
+            # ResultSelector: reshape Lambda output before merging
+            ResultSelector:
+              status.$: "$.Payload.status"
+              errorCode.$: "$.Payload.errorCode"
+            # OutputPath: what portion of state data to pass to next state
+            OutputPath: "$"
+            # Timeout
+            TimeoutSeconds: 30
+            HeartbeatSeconds: 10          # for async tasks, max time between heartbeats
+            # Retry logic — retries on transient errors
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                  - Lambda.SdkClientException
+                  - Lambda.TooManyRequestsException
+                IntervalSeconds: 2        # initial wait between retries
+                MaxAttempts: 3            # total retries (0 = no retry)
+                BackoffRate: 2.0          # multiply interval by this after each retry
+                JitterStrategy: FULL      # add random jitter to avoid thundering herd
+            # Catch — handle specific errors
+            Catch:
+              - ErrorEquals:
+                  - States.TaskFailed
+                  - ValidationError
+                Next: HandleValidationError
+                ResultPath: "$.error"     # put error info here
+            Next: CheckValidationResult
+
+          # ── Choice state — conditional branching ───────────────
+          CheckValidationResult:
+            Type: Choice
+            Choices:
+              - Variable: "$.validation.status"
+                StringEquals: VALID
+                Next: ChargePayment
+              - Variable: "$.validation.status"
+                StringEquals: INVALID
+                Next: HandleValidationError
+              - Variable: "$.validation.errorCode"
+                NumericGreaterThan: 400
+                Next: HandleValidationError
+            Default: HandleValidationError  # fallback if no rule matches
+
+          # ── Parallel state — run branches simultaneously ────────
+          ChargePayment:
+            Type: Parallel
+            Branches:
+              - StartAt: ProcessPayment
+                States:
+                  ProcessPayment:
+                    Type: Task
+                    Resource: !GetAtt ChargePaymentLambdaFunction.Arn
+                    Parameters:
+                      orderId.$: "$.orderId"
+                      amount.$: "$.amount"
+                    Retry:
+                      - ErrorEquals: [PaymentGatewayError]
+                        IntervalSeconds: 5
+                        MaxAttempts: 2
+                    End: true
+              - StartAt: ReserveInventory
+                States:
+                  ReserveInventory:
+                    Type: Task
+                    # SDK integration — call DynamoDB directly (no Lambda)
+                    Resource: arn:aws:states:::dynamodb:updateItem
+                    Parameters:
+                      TableName: orders-${self:provider.stage}
+                      Key:
+                        orderId:
+                          S.$: "$.orderId"
+                      UpdateExpression: SET #s = :reserved
+                      ExpressionAttributeNames:
+                        "#s": status
+                      ExpressionAttributeValues:
+                        ":reserved":
+                          S: RESERVED
+                    End: true
+            ResultPath: "$.paymentResult"
+            Catch:
+              - ErrorEquals: [States.ALL]
+                Next: CompensateOrder
+                ResultPath: "$.error"
+            Next: FulfillOrder
+
+          # ── Task: fulfill the order ─────────────────────────────
+          FulfillOrder:
+            Type: Task
+            Resource: !GetAtt FulfillOrderLambdaFunction.Arn
+            TimeoutSeconds: 60
+            Next: NotifyCustomer
+
+          # ── Task: send notification ─────────────────────────────
+          NotifyCustomer:
+            Type: Task
+            # SDK integration — publish to SNS directly
+            Resource: arn:aws:states:::sns:publish
+            Parameters:
+              TopicArn: !Ref OrdersTopic
+              Message.$: States.Format('Order {} has been fulfilled', $.orderId)
+              Subject: Order Confirmation
+            ResultPath: null             # discard SNS response
+            Next: OrderComplete
+
+          # ── Succeed state ───────────────────────────────────────
+          OrderComplete:
+            Type: Succeed
+
+          # ── Wait state — pause execution ────────────────────────
+          # WaitForApproval:
+          #   Type: Wait
+          #   Seconds: 86400             # static: wait 24 hours
+          #   # TimestampPath: "$.waitUntil"  # dynamic: wait until this ISO-8601 timestamp
+          #   Next: ProcessApproval
+
+          # ── Error handling states ───────────────────────────────
+          HandleValidationError:
+            Type: Task
+            Resource: !GetAtt SendNotificationLambdaFunction.Arn
+            Parameters:
+              type: VALIDATION_FAILED
+              orderId.$: "$.orderId"
+            Next: OrderFailed
+
+          CompensateOrder:
+            Type: Task
+            Resource: !GetAtt CompensateOrderLambdaFunction.Arn
+            Parameters:
+              orderId.$: "$.orderId"
+              error.$: "$.error"
+            Next: OrderFailed
+
+          # ── Fail state — terminal failure ───────────────────────
+          OrderFailed:
+            Type: Fail
+            Error: OrderProcessingFailed
+            Cause: "Order processing failed after all retries"
+
+    # ================================================================
+    #  STATE MACHINE 2 — Express Workflow (high-volume, 5-min max)
+    # ================================================================
+    expressWorkflow:
+      name: express-workflow-${self:provider.stage}
+      type: EXPRESS
+
+      loggingConfig:
+        level: ERROR
+        includeExecutionData: false
+        destinations:
+          - cloudWatchLogsLogGroup:
+              logGroupArn: !GetAtt ExpressLogGroup.Arn
+
+      definition:
+        Comment: "High-volume short-duration workflow"
+        StartAt: ProcessItem
+        States:
+          ProcessItem:
+            Type: Task
+            Resource: !GetAtt ValidateOrderLambdaFunction.Arn
+            Retry:
+              - ErrorEquals: [States.ALL]
+                MaxAttempts: 2
+            End: true
+
+    # ================================================================
+    #  STATE MACHINE 3 — Map state (process each item in an array)
+    # ================================================================
+    batchProcessing:
+      name: batch-processing-${self:provider.stage}
+      type: STANDARD
+      definition:
+        Comment: "Process a list of items in parallel"
+        StartAt: ProcessBatch
+        States:
+          ProcessBatch:
+            Type: Map
+            ItemsPath: "$.items"        # array in the input to iterate over
+            ItemSelector:               # reshape each item before passing to iterator
+              item.$: "$$.Map.Item.Value"
+              index.$: "$$.Map.Item.Index"
+            MaxConcurrency: 10          # max parallel iterations (0 = unlimited)
+            ToleratedFailurePercentage: 20  # allow 20% of items to fail
+            Iterator:
+              StartAt: ProcessSingleItem
+              States:
+                ProcessSingleItem:
+                  Type: Task
+                  Resource: !GetAtt ValidateOrderLambdaFunction.Arn
+                  End: true
+            End: true
+
+resources:
+  Resources:
+
+    OrderStateMachineLogGroup:
+      Type: AWS::Logs::LogGroup
+      Properties:
+        LogGroupName: /aws/states/order-processing-${self:provider.stage}
+        RetentionInDays: 14
+
+    ExpressLogGroup:
+      Type: AWS::Logs::LogGroup
+      Properties:
+        LogGroupName: /aws/states/express-workflow-${self:provider.stage}
+        RetentionInDays: 7
+
+    OrdersTopic:
+      Type: AWS::SNS::Topic
+      Properties:
+        TopicName: orders-sf-${self:provider.stage}
+
+    # IAM role for Step Functions to invoke Lambda and other services
+    StepFunctionsRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: states.amazonaws.com
+              Action: sts:AssumeRole
+        Policies:
+          - PolicyName: StepFunctionsPolicy
+            PolicyDocument:
+              Statement:
+                - Effect: Allow
+                  Action: lambda:InvokeFunction
+                  Resource:
+                    - !GetAtt ValidateOrderLambdaFunction.Arn
+                    - !GetAtt ChargePaymentLambdaFunction.Arn
+                    - !GetAtt FulfillOrderLambdaFunction.Arn
+                    - !GetAtt SendNotificationLambdaFunction.Arn
+                    - !GetAtt CompensateOrderLambdaFunction.Arn
+                - Effect: Allow
+                  Action:
+                    - dynamodb:UpdateItem
+                    - dynamodb:GetItem
+                  Resource: "*"
+                - Effect: Allow
+                  Action: sns:Publish
+                  Resource: !Ref OrdersTopic
+                - Effect: Allow
+                  Action:
+                    - logs:CreateLogDelivery
+                    - logs:GetLogDelivery
+                    - logs:UpdateLogDelivery
+                    - logs:DeleteLogDelivery
+                    - logs:ListLogDeliveries
+                    - logs:PutLogEvents
+                    - logs:PutResourcePolicy
+                    - logs:DescribeResourcePolicies
+                    - logs:DescribeLogGroups
+                    - xray:PutTraceSegments
+                    - xray:PutTelemetryRecords
+                  Resource: "*"
+
+  Outputs:
+    OrderStateMachineArn:
+      Value: !Ref OrderStateMachine
+      Export:
+        Name: ${self:service}-${self:provider.stage}-StateMachineArn
+
+plugins:
+  - serverless-step-functions

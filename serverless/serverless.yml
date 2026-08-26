@@ -1,0 +1,101 @@
+service: service-name
+provider:
+  name: aws
+  runtime: nodejs24.x
+  lambdaHashingVersion: '20201221'
+  region: ap-south-2
+  # stage can be used to segregate endpoints for each instance(dev, testing, prod...)
+  stage: dev
+  # ENV variables which are consumed as process.env.variable in Lambda code 
+  environment:
+    DB_PREFIX: 'dev_stage'
+  # IAM Roles config : 
+  # Config to show on what services (actions) this lambda can perform 
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - dynamodb:Query
+            - dynamodb:Scan
+            - dynamodb:GetItem
+            - dynamodb:PutItem
+            - dynamodb:UpdateItem
+            - dynamodb:DeleteItem
+            - dynamodb:CreateTable
+          Resource:
+            - "*"
+        - Effect: Allow
+          Action:
+            - s3:GetObject
+            - s3:PutObject
+          Resource:
+            - arn:aws:s3:::testserverlesslambda-v1/*
+  httpApi: 
+    name: customAPIGateway
+    cors: 
+      allowedOrigins: 
+          - '*'
+      allowedMethods: 
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+      allowedHeaders: 
+          - Content-Type
+          - Authorization
+    disableDefaultEndpoint: false
+    payload: '2.0'
+  
+# Lambda function name will be (serviceName-Stage-functionName) 
+functions:
+  lambda-name: 
+    # serverless function name which we export from handler.js
+    handler: handler.lambdaServerlessFunction
+    timeout: 30
+    memorySize: 
+    # Layer config using layer ARN : 
+    # can have max of 5 layers
+    # layers:
+    #   - arn:aws:lambda:ap-south-2:340290106543:layer:myLayer:2
+    # API gateway endpoints 
+    events:
+      - httpApi:
+          path: /v1/login
+          method: POST
+          cors: true
+      - httpApi:
+          path: /v1/getPreSignedURL
+          method: POST
+          cors: true
+      - httpApi:
+          path: /v1/pathParam/{param}
+          method: POST
+          cors: true
+
+# DynamoDB : 
+resources:
+  Resources:
+    OrdersTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: Orders
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: orderId
+            AttributeType: S
+          - AttributeName: status
+            AttributeType: S
+        KeySchema:
+          - AttributeName: orderId
+            KeyType: HASH
+        GlobalSecondaryIndexes:
+          - IndexName: StatusIndex
+            KeySchema:
+              - AttributeName: status
+                KeyType: HASH
+            Projection:
+              ProjectionType: ALL
+
+              

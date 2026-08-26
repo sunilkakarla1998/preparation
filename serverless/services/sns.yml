@@ -1,0 +1,267 @@
+# ==============================================================
+# sns.yml — AWS SNS: Topics, subscriptions, filtering, fanout
+# ==============================================================
+# SNS (Simple Notification Service) — pub/sub messaging.
+#
+# USE CASES:
+#   Fan-out pattern     — one publish reaches many subscribers simultaneously
+#   Alert notifications — email/SMS on errors or events
+#   Lambda trigger      — SNS message triggers Lambda directly
+#   SQS fanout          — SNS → multiple SQS queues (decouple + replay)
+#   Mobile push         — APNs (iOS) / FCM (Android) push notifications
+#   HTTP webhooks       — POST to external endpoints on event
+#
+# STANDARD vs FIFO:
+#   Standard — at-least-once delivery, unordered, unlimited TPS
+#   FIFO     — exactly-once, ordered within message group, 300 TPS
+#              works only with FIFO SQS subscribers
+#
+# Deploy:  serverless deploy --config services/sns.yml
+# ==============================================================
+
+service: sns-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - sns:Publish
+            - sns:GetTopicAttributes
+            - sns:ListSubscriptionsByTopic
+          Resource:
+            - !Ref OrdersTopic
+            - !Ref AlertsTopic
+
+functions:
+
+  # ── Lambda triggered by SNS ───────────────────────────────
+  processOrderEvent:
+    handler: src/handlers/sns.processOrder
+    events:
+      - sns:
+          arn: !Ref OrdersTopic
+          topicName: orders-${self:provider.stage}
+
+          # filterPolicy: only invoke Lambda for matching attributes
+          # Attributes must be set by publisher with MessageAttributes
+          filterPolicy:
+            eventType:
+              - ORDER_PLACED
+              - ORDER_CANCELLED
+            region:
+              - IN
+              - US
+
+          # filterPolicyScope:
+          #   MessageBody   — filter on JSON body fields (SNS newer feature)
+          #   MessageAttributes — filter on message attributes (default)
+
+  processAlerts:
+    handler: src/handlers/sns.processAlert
+    events:
+      - sns:
+          arn: !Ref AlertsTopic
+          topicName: alerts-${self:provider.stage}
+          filterPolicy:
+            severity:
+              - CRITICAL
+              - HIGH
+
+  # ── Publisher Lambda ──────────────────────────────────────
+  publishEvent:
+    handler: src/handlers/publisher.send
+
+resources:
+  Resources:
+
+    # ================================================================
+    #  TOPIC 1 — Standard topic with multiple subscriber types
+    # ================================================================
+    OrdersTopic:
+      Type: AWS::SNS::Topic
+      Properties:
+        TopicName: orders-${self:provider.stage}
+        DisplayName: Orders Events     # shown in email subject
+
+        # ── Server-side encryption ────────────────────────────────
+        KmsMasterKeyId: alias/aws/sns  # encrypt messages at rest
+
+        # ── Delivery retry policy ─────────────────────────────────
+        # Controls retries for HTTP/HTTPS endpoints
+        # (Lambda/SQS have their own retry logic)
+        # DeliveryStatusLogging:
+        #   - Protocol: lambda
+        #     SuccessFeedbackRoleArn: !GetAtt SNSLoggingRole.Arn
+        #     FailureFeedbackRoleArn: !GetAtt SNSLoggingRole.Arn
+        #     SuccessFeedbackSampleRate: 100
+
+        Tags:
+          - Key: Environment
+            Value: ${self:provider.stage}
+
+    # ================================================================
+    #  TOPIC 2 — FIFO topic (ordered, exactly-once)
+    # ================================================================
+    OrdersFifoTopic:
+      Type: AWS::SNS::Topic
+      Properties:
+        # FIFO topic names MUST end with .fifo
+        TopicName: orders-${self:provider.stage}.fifo
+        FifoTopic: true
+        ContentBasedDeduplication: true    # SHA-256 of body = dedup ID
+
+    # ================================================================
+    #  TOPIC 3 — Alerts topic
+    # ================================================================
+    AlertsTopic:
+      Type: AWS::SNS::Topic
+      Properties:
+        TopicName: alerts-${self:provider.stage}
+
+    # ================================================================
+    #  SUBSCRIPTIONS
+    # ================================================================
+
+    # ── SQS subscription (fan-out: SNS → SQS → Lambda) ──────────
+    # Most reliable pattern — SQS buffers and retries if Lambda is throttled
+    OrdersQueueSubscription:
+      Type: AWS::SNS::Subscription
+      Properties:
+        TopicArn: !Ref OrdersTopic
+        Protocol: sqs                      # sqs | lambda | email | http | https | sms | firehose
+        Endpoint: !GetAtt OrdersQueue.Arn
+
+        # ── Message filtering ─────────────────────────────────────
+        # Only deliver messages whose attributes match this policy
+        FilterPolicy:
+          eventType:
+            - ORDER_PLACED
+            - ORDER_SHIPPED
+        FilterPolicyScope: MessageAttributes   # MessageAttributes | MessageBody
+
+        # ── Raw message delivery ──────────────────────────────────
+        # true  = deliver only the raw message body (no SNS envelope JSON)
+        # false = wrap message in SNS JSON envelope (default)
+        # Use true when the subscriber (SQS/Lambda) only needs the body
+        RawMessageDelivery: true
+
+    # ── Email subscription ────────────────────────────────────
+    AlertEmailSubscription:
+      Type: AWS::SNS::Subscription
+      Properties:
+        TopicArn: !Ref AlertsTopic
+        Protocol: email
+        Endpoint: ops-team@mycompany.com
+        # Note: email subscriptions require manual confirmation by the recipient
+
+    # ── SMS subscription ──────────────────────────────────────
+    # AlertSMSSubscription:
+    #   Type: AWS::SNS::Subscription
+    #   Properties:
+    #     TopicArn: !Ref AlertsTopic
+    #     Protocol: sms
+    #     Endpoint: "+919876543210"    # E.164 format
+
+    # ── HTTPS webhook subscription ────────────────────────────
+    # AlertWebhookSubscription:
+    #   Type: AWS::SNS::Subscription
+    #   Properties:
+    #     TopicArn: !Ref AlertsTopic
+    #     Protocol: https
+    #     Endpoint: https://hooks.myapp.com/alerts
+    #     DeliveryPolicy:
+    #       healthyRetryPolicy:
+    #         numRetries: 20
+    #         minDelayTarget: 20      # seconds between retries
+    #         maxDelayTarget: 300
+    #         numNoDelayRetries: 0
+    #         numMinDelayRetries: 3
+    #         numMaxDelayRetries: 17
+    #         backoffFunction: exponential  # linear | arithmetic | geometric | exponential
+
+    # ── Kinesis Data Firehose subscription (log all events) ───
+    # OrdersFirehoseSubscription:
+    #   Type: AWS::SNS::Subscription
+    #   Properties:
+    #     TopicArn: !Ref OrdersTopic
+    #     Protocol: firehose
+    #     Endpoint: !GetAtt DeliveryStream.Arn
+    #     SubscriptionRoleArn: !GetAtt FirehoseRole.Arn
+
+    # ================================================================
+    #  SNS TOPIC POLICY — who can publish to this topic
+    # ================================================================
+    OrdersTopicPolicy:
+      Type: AWS::SNS::TopicPolicy
+      Properties:
+        Topics:
+          - !Ref OrdersTopic
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            # Allow this account's Lambda to publish
+            - Sid: AllowLambdaPublish
+              Effect: Allow
+              Principal:
+                AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+              Action: sns:Publish
+              Resource: !Ref OrdersTopic
+            # Allow CloudWatch Events (EventBridge) to publish
+            - Sid: AllowEventBridge
+              Effect: Allow
+              Principal:
+                Service: events.amazonaws.com
+              Action: sns:Publish
+              Resource: !Ref OrdersTopic
+
+    # ================================================================
+    #  SQS Queue (subscriber to OrdersTopic above)
+    # ================================================================
+    OrdersQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: orders-queue-${self:provider.stage}
+        VisibilityTimeout: 300
+        MessageRetentionPeriod: 86400
+        RedrivePolicy:
+          deadLetterTargetArn: !GetAtt OrdersDLQ.Arn
+          maxReceiveCount: 3
+
+    OrdersQueuePolicy:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - !Ref OrdersQueue
+        PolicyDocument:
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: sns.amazonaws.com
+              Action: sqs:SendMessage
+              Resource: !GetAtt OrdersQueue.Arn
+              Condition:
+                ArnEquals:
+                  aws:SourceArn: !Ref OrdersTopic
+
+    OrdersDLQ:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: orders-dlq-${self:provider.stage}
+        MessageRetentionPeriod: 1209600
+
+  Outputs:
+    OrdersTopicArn:
+      Value: !Ref OrdersTopic
+      Export:
+        Name: ${self:service}-${self:provider.stage}-OrdersTopicArn
+    AlertsTopicArn:
+      Value: !Ref AlertsTopic
+      Export:
+        Name: ${self:service}-${self:provider.stage}-AlertsTopicArn

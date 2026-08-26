@@ -1,0 +1,329 @@
+# ==============================================================
+# cloudfront.yml — AWS CloudFront: CDN distribution
+# ==============================================================
+# CloudFront is AWS's CDN — it caches content at 400+ edge
+# locations globally for low-latency delivery.
+#
+# USE CASES:
+#   Static website (S3 origin)   — serve HTML/CSS/JS globally
+#   API acceleration             — cache API Gateway responses at edge
+#   Lambda@Edge / CloudFront Functions — run code at the edge
+#   Security                     — WAF integration, DDoS protection (Shield)
+#   Video streaming              — HLS/DASH streaming with signed URLs
+#
+# Deploy:  serverless deploy --config services/cloudfront.yml
+# ==============================================================
+
+service: cloudfront-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: us-east-1                   # CloudFront certificates MUST be in us-east-1
+  stage: ${opt:stage, 'dev'}
+
+functions:
+  # Lambda@Edge functions MUST be deployed in us-east-1
+  viewerRequest:
+    handler: src/edge/viewerRequest.handler
+    # Lambda@Edge constraints:
+    #   memorySize: max 128MB (viewer) / 10240MB (origin)
+    #   timeout: max 5s (viewer) / 30s (origin)
+    #   no VPC, no env variables, no layers
+    memorySize: 128
+    timeout: 5
+
+resources:
+  Resources:
+
+    # ================================================================
+    #  ACM CERTIFICATE (must be in us-east-1 for CloudFront)
+    # ================================================================
+    # Certificate:
+    #   Type: AWS::CertificateManager::Certificate
+    #   Properties:
+    #     DomainName: myapp.com
+    #     SubjectAlternativeNames:
+    #       - www.myapp.com
+    #       - api.myapp.com
+    #     ValidationMethod: DNS        # DNS | EMAIL
+    #     DomainValidationOptions:
+    #       - DomainName: myapp.com
+    #         HostedZoneId: Z1234567890
+
+    # ================================================================
+    #  S3 ORIGIN BUCKET
+    # ================================================================
+    WebsiteBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: ${self:service}-website-${self:provider.stage}
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          IgnorePublicAcls: true
+          BlockPublicPolicy: true
+          RestrictPublicBuckets: true
+
+    # ── OAC — Origin Access Control (replaces legacy OAI) ─────────
+    # Allows CloudFront to access the private S3 bucket
+    OriginAccessControl:
+      Type: AWS::CloudFront::OriginAccessControl
+      Properties:
+        OriginAccessControlConfig:
+          Name: ${self:service}-oac-${self:provider.stage}
+          OriginAccessControlOriginType: s3
+          SigningBehavior: always       # always | never | no-override
+          SigningProtocol: sigv4
+
+    # ── Bucket policy: allow CloudFront OAC only ──────────────────
+    WebsiteBucketPolicy:
+      Type: AWS::S3::BucketPolicy
+      Properties:
+        Bucket: !Ref WebsiteBucket
+        PolicyDocument:
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: cloudfront.amazonaws.com
+              Action: s3:GetObject
+              Resource: !Sub "${WebsiteBucket.Arn}/*"
+              Condition:
+                StringEquals:
+                  AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}"
+
+    # ================================================================
+    #  CACHE POLICIES
+    # ================================================================
+
+    # Custom cache policy — cache based on query strings / headers
+    APICachePolicy:
+      Type: AWS::CloudFront::CachePolicy
+      Properties:
+        CachePolicyConfig:
+          Name: api-cache-policy-${self:provider.stage}
+          DefaultTTL: 60              # seconds; default cache time
+          MinTTL: 0                   # minimum TTL (override Cache-Control: no-cache)
+          MaxTTL: 300                 # maximum TTL
+          ParametersInCacheKeyAndForwardedToOrigin:
+            EnableAcceptEncodingGzip: true
+            EnableAcceptEncodingBrotli: true
+            HeadersConfig:
+              HeaderBehavior: none    # none | whitelist
+              # Headers:              # only needed for whitelist
+              #   Quantity: 1
+              #   Items: [Authorization]
+            QueryStringsConfig:
+              QueryStringBehavior: whitelist  # none | whitelist | allExcept | all
+              QueryStrings:
+                Quantity: 2
+                Items:
+                  - version
+                  - locale
+            CookiesConfig:
+              CookieBehavior: none    # none | whitelist | allExcept | all
+
+    # ================================================================
+    #  ORIGIN REQUEST POLICY
+    # ================================================================
+    # Controls what is forwarded to the origin (API Gateway / Lambda)
+    APIOriginRequestPolicy:
+      Type: AWS::CloudFront::OriginRequestPolicy
+      Properties:
+        OriginRequestPolicyConfig:
+          Name: api-origin-policy-${self:provider.stage}
+          HeadersConfig:
+            HeaderBehavior: whitelist
+            Headers:
+              Quantity: 2
+              Items:
+                - Authorization
+                - X-Api-Key
+          QueryStringsConfig:
+            QueryStringBehavior: all    # forward all query strings to origin
+          CookiesConfig:
+            CookieBehavior: none
+
+    # ================================================================
+    #  CLOUDFRONT DISTRIBUTION
+    # ================================================================
+    CloudFrontDistribution:
+      Type: AWS::CloudFront::Distribution
+      Properties:
+        DistributionConfig:
+          Comment: ${self:service}-${self:provider.stage}
+          Enabled: true
+          HttpVersion: http2and3      # http1.1 | http2 | http3 | http2and3
+          IPV6Enabled: true
+          PriceClass: PriceClass_100  # PriceClass_100 (NA+EU) | PriceClass_200 (+Asia) | PriceClass_All
+
+          # ── Custom domain ─────────────────────────────────────────
+          # Aliases:
+          #   - myapp.com
+          #   - www.myapp.com
+          # ViewerCertificate:
+          #   AcmCertificateArn: !Ref Certificate
+          #   SslSupportMethod: sni-only        # sni-only (modern) | vip (legacy, expensive)
+          #   MinimumProtocolVersion: TLSv1.2_2021
+
+          # Default certificate (uses *.cloudfront.net domain)
+          ViewerCertificate:
+            CloudFrontDefaultCertificate: true
+
+          # ── Default root object ───────────────────────────────────
+          DefaultRootObject: index.html
+
+          # ── Custom error pages ────────────────────────────────────
+          CustomErrorResponses:
+            - ErrorCode: 403
+              ResponseCode: 200
+              ResponsePagePath: /index.html   # SPA: redirect 403/404 → index.html
+              ErrorCachingMinTTL: 10
+            - ErrorCode: 404
+              ResponseCode: 200
+              ResponsePagePath: /index.html
+              ErrorCachingMinTTL: 10
+
+          # ── Origins ───────────────────────────────────────────────
+          Origins:
+            # Origin 1: S3 (static website)
+            - Id: S3Origin
+              DomainName: !GetAtt WebsiteBucket.RegionalDomainName
+              S3OriginConfig:
+                OriginAccessIdentity: ""    # empty when using OAC
+              OriginAccessControlId: !Ref OriginAccessControl
+              # OriginShield: enable an additional caching layer
+              OriginShield:
+                Enabled: true
+                OriginShieldRegion: ap-south-1
+
+            # Origin 2: API Gateway (HTTP API)
+            - Id: APIGatewayOrigin
+              DomainName: !Sub "${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+              CustomOriginConfig:
+                HTTPSPort: 443
+                OriginProtocolPolicy: https-only
+                OriginSSLProtocols: [TLSv1.2]
+              OriginPath: /${self:provider.stage}    # strip stage prefix
+              OriginCustomHeaders:                   # add headers to origin requests
+                - HeaderName: X-Origin-Verify
+                  HeaderValue: my-secret-header-value
+
+          # ── Default cache behaviour (S3) ─────────────────────────
+          DefaultCacheBehavior:
+            TargetOriginId: S3Origin
+            ViewerProtocolPolicy: redirect-to-https  # allow-all | https-only | redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD]
+            Compress: true                           # gzip/brotli compression
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # Managed-CachingOptimized
+            # CachePolicyId: !Ref APICachePolicy     # custom cache policy
+
+            # Lambda@Edge association
+            LambdaFunctionAssociations:
+              - EventType: viewer-request            # viewer-request | viewer-response | origin-request | origin-response
+                LambdaFunctionARN: !Sub "${ViewerRequestLambdaFunction.Arn}:${ViewerRequestLambdaVersion}"
+                IncludeBody: false
+
+            # Response headers policy (security headers)
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+
+          # ── Additional cache behaviours (path-based routing) ──────
+          CacheBehaviors:
+            # /api/* → API Gateway, no cache
+            - PathPattern: /api/*
+              TargetOriginId: APIGatewayOrigin
+              ViewerProtocolPolicy: https-only
+              AllowedMethods: [DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT]
+              CachedMethods: [GET, HEAD]
+              Compress: true
+              CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad    # Managed-CachingDisabled
+              OriginRequestPolicyId: !Ref APIOriginRequestPolicy
+              # Forward Authorization header to API
+              ForwardedValues:          # legacy; prefer CachePolicy + OriginRequestPolicy
+                QueryString: true
+                Headers: [Authorization]
+                Cookies:
+                  Forward: none
+
+            # /static/* → S3, long cache (versioned assets)
+            - PathPattern: /static/*
+              TargetOriginId: S3Origin
+              ViewerProtocolPolicy: redirect-to-https
+              AllowedMethods: [GET, HEAD]
+              CachedMethods: [GET, HEAD]
+              Compress: true
+              CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # Managed-CachingOptimized
+
+          # ── WAF association ───────────────────────────────────────
+          # WebACLId: arn:aws:wafv2:us-east-1:123:global/webacl/my-acl/abc
+
+          # ── Logging ───────────────────────────────────────────────
+          Logging:
+            Bucket: !GetAtt LogsBucket.DomainName
+            IncludeCookies: false
+            Prefix: cloudfront/
+
+          # ── Geo restriction ───────────────────────────────────────
+          # Restrictions:
+          #   GeoRestriction:
+          #     RestrictionType: blacklist   # blacklist | whitelist | none
+          #     Locations: [RU, CN, KP]
+
+        Tags:
+          - Key: Environment
+            Value: ${self:provider.stage}
+
+    # ================================================================
+    #  RESPONSE HEADERS POLICY (security headers)
+    # ================================================================
+    SecurityHeadersPolicy:
+      Type: AWS::CloudFront::ResponseHeadersPolicy
+      Properties:
+        ResponseHeadersPolicyConfig:
+          Name: security-headers-${self:provider.stage}
+          SecurityHeadersConfig:
+            StrictTransportSecurity:
+              AccessControlMaxAgeSec: 31536000   # 1 year
+              IncludeSubdomains: true
+              Preload: true
+              Override: true
+            ContentTypeOptions:
+              Override: true             # X-Content-Type-Options: nosniff
+            FrameOptions:
+              FrameOption: DENY          # X-Frame-Options: DENY | SAMEORIGIN
+              Override: true
+            XSSProtection:
+              ModeBlock: true
+              Protection: true
+              Override: true
+            ReferrerPolicy:
+              ReferrerPolicy: strict-origin-when-cross-origin
+              Override: true
+          CustomHeadersConfig:
+            Items:
+              - Header: Permissions-Policy
+                Value: "camera=(), microphone=(), geolocation=()"
+                Override: true
+
+    LogsBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: ${self:service}-cf-logs-${self:provider.stage}
+        OwnershipControls:
+          Rules:
+            - ObjectOwnership: BucketOwnerPreferred
+        LifecycleConfiguration:
+          Rules:
+            - Id: expire-logs
+              Status: Enabled
+              ExpirationInDays: 90
+
+  Outputs:
+    DistributionId:
+      Value: !Ref CloudFrontDistribution
+      Export:
+        Name: ${self:service}-${self:provider.stage}-DistributionId
+    DistributionDomain:
+      Value: !GetAtt CloudFrontDistribution.DomainName
+      Export:
+        Name: ${self:service}-${self:provider.stage}-DistributionDomain

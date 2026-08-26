@@ -1,0 +1,336 @@
+# ==============================================================
+# eventbridge.yml — AWS EventBridge: Rules, schedules, patterns
+# ==============================================================
+# EventBridge is a serverless event bus that connects AWS services,
+# SaaS apps, and custom apps using events.
+#
+# KEY CONCEPTS:
+#   Event Bus   — channel that receives events (default or custom)
+#   Rule        — pattern or schedule that matches events and routes them
+#   Target      — where matched events are sent (Lambda, SQS, SNS, etc.)
+#   Pipe        — point-to-point connection (source → filter → enrichment → target)
+#   Schema Registry — auto-discover and version event schemas
+#
+# USE CASES:
+#   Scheduled jobs (cron)     — replace traditional cron servers
+#   Microservice events       — decouple services via events
+#   AWS service integration   — react to EC2 state changes, CodePipeline, etc.
+#   SaaS integration          — Zendesk, Datadog, PagerDuty events in your bus
+#
+# Deploy:  serverless deploy --config services/eventbridge.yml
+# ==============================================================
+
+service: eventbridge-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - events:PutEvents         # publish events to the bus
+          Resource:
+            - !GetAtt MyEventBus.Arn
+
+functions:
+
+  # ================================================================
+  #  SCHEDULE TRIGGERS (cron / rate expressions)
+  # ================================================================
+
+  # ── Run every 5 minutes ─────────────────────────────────────
+  everyFiveMinutes:
+    handler: src/handlers/scheduler.ping
+    events:
+      - schedule:
+          name: ping-${self:provider.stage}
+          rate: rate(5 minutes)       # every 5 minutes
+          enabled: true
+          input:                       # static payload sent to Lambda
+            action: ping
+            stage: ${self:provider.stage}
+
+  # ── Cron schedule ───────────────────────────────────────────
+  dailyReport:
+    handler: src/handlers/scheduler.dailyReport
+    timeout: 300
+    events:
+      - schedule:
+          name: daily-report-${self:provider.stage}
+          # cron(minute hour day-of-month month day-of-week year)
+          rate: cron(0 1 * * ? *)      # every day at 01:00 UTC
+          # cron(0 12 * * ? *)         — every day at noon UTC
+          # cron(0 8 ? * MON-FRI *)    — weekdays at 8 AM UTC
+          # cron(0/15 10-19 ? * MON-FRI *) — every 15 min, 10-19h, weekdays
+          enabled: ${self:custom.schedulerEnabled.${self:provider.stage}}
+          inputTransformer:            # transform the event before passing to Lambda
+            inputPathsMap:
+              time: "$.time"
+              stage: "$.resources"
+            inputTemplate: '{"time": <time>, "stage": "${self:provider.stage}"}'
+
+  # ── First day of month ──────────────────────────────────────
+  monthlyBilling:
+    handler: src/handlers/scheduler.monthlyBilling
+    events:
+      - schedule:
+          rate: cron(0 0 1 * ? *)      # 1st of every month at midnight UTC
+
+  # ── Multiple schedules for the same function ────────────────
+  multiSchedule:
+    handler: src/handlers/scheduler.multiSchedule
+    events:
+      - schedule:
+          name: multi-morning-${self:provider.stage}
+          rate: cron(0 6 * * ? *)      # 6 AM daily
+          input:
+            slot: morning
+      - schedule:
+          name: multi-evening-${self:provider.stage}
+          rate: cron(0 18 * * ? *)     # 6 PM daily
+          input:
+            slot: evening
+
+  # ================================================================
+  #  EVENT PATTERN TRIGGERS (react to events on the bus)
+  # ================================================================
+
+  # ── Custom event bus: react to application events ─────────────
+  processUserEvent:
+    handler: src/handlers/events.processUser
+    events:
+      - eventBridge:
+          eventBus: !Ref MyEventBus    # custom bus
+          pattern:
+            source:
+              - my.users.service       # matches events with this source
+            detail-type:
+              - UserRegistered
+              - UserDeleted
+            detail:                    # match on event body fields
+              userId:
+                - exists: true
+              role:
+                - admin
+                - manager
+
+  # ── Default bus: react to AWS service events ──────────────────
+  processEC2Event:
+    handler: src/handlers/events.processEC2
+    events:
+      - eventBridge:
+          pattern:
+            source:
+              - aws.ec2                # events from EC2
+            detail-type:
+              - EC2 Instance State-change Notification
+            detail:
+              state:
+                - stopped
+                - terminated
+
+  # ── CodePipeline failure alert ────────────────────────────────
+  pipelineFailureAlert:
+    handler: src/handlers/events.pipelineFailure
+    events:
+      - eventBridge:
+          pattern:
+            source:
+              - aws.codepipeline
+            detail-type:
+              - CodePipeline Pipeline Execution State Change
+            detail:
+              state:
+                - FAILED
+
+  # ── S3 events through EventBridge ─────────────────────────────
+  # Requires: S3 bucket's EventBridge notifications enabled
+  processS3Event:
+    handler: src/handlers/events.processS3
+    events:
+      - eventBridge:
+          pattern:
+            source:
+              - aws.s3
+            detail-type:
+              - Object Created
+            detail:
+              bucket:
+                name:
+                  - my-uploads-${self:provider.stage}
+              object:
+                key:
+                  - prefix: uploads/
+
+  # ── Publisher function ─────────────────────────────────────────
+  publishEvent:
+    handler: src/handlers/publisher.publish
+
+resources:
+  Resources:
+
+    # ================================================================
+    #  CUSTOM EVENT BUS
+    # ================================================================
+    MyEventBus:
+      Type: AWS::Events::EventBus
+      Properties:
+        Name: ${self:service}-bus-${self:provider.stage}
+        # Tags:
+        #   - Key: Environment
+        #     Value: ${self:provider.stage}
+
+    # ================================================================
+    #  EVENT BUS POLICY — allow other accounts/services to publish
+    # ================================================================
+    MyEventBusPolicy:
+      Type: AWS::Events::EventBusPolicy
+      Properties:
+        EventBusName: !Ref MyEventBus
+        StatementId: AllowSameAccountPublish
+        Action: events:PutEvents
+        Principal: !Sub "${AWS::AccountId}"
+        # Condition:           # restrict by org/account
+        #   Type: StringEquals
+        #   Key: aws:PrincipalOrgID
+        #   Value: o-xxxxxxxxxx
+
+    # ================================================================
+    #  RULES on the custom bus (defined outside Serverless functions)
+    # ================================================================
+
+    # Rule: route all order events to SQS (for reliable processing)
+    OrderToQueueRule:
+      Type: AWS::Events::Rule
+      Properties:
+        Name: orders-to-queue-${self:provider.stage}
+        EventBusName: !Ref MyEventBus
+        Description: Route order events to SQS for processing
+        State: ENABLED             # ENABLED | DISABLED
+        EventPattern:
+          source:
+            - my.orders.service
+          detail-type:
+            - OrderPlaced
+            - OrderCancelled
+        Targets:
+          - Id: OrdersQueueTarget
+            Arn: !GetAtt OrdersQueue.Arn
+            # InputTransformer: reshape the event before sending
+            InputTransformer:
+              InputPathsMap:
+                orderId: "$.detail.orderId"
+                eventType: "$.detail-type"
+                ts: "$.time"
+              InputTemplate: |
+                {
+                  "orderId": "<orderId>",
+                  "eventType": "<eventType>",
+                  "timestamp": "<ts>"
+                }
+            # RetryPolicy — how many times to retry failed target delivery
+            RetryPolicy:
+              MaximumRetryAttempts: 3
+              MaximumEventAgeInSeconds: 3600  # discard events older than 1 hour
+            # DeadLetterConfig — where to send undeliverable events
+            DeadLetterConfig:
+              Arn: !GetAtt EventsDLQ.Arn
+
+    # ── Permission: EventBridge → SQS ────────────────────────────
+    OrdersQueuePolicy:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - !Ref OrdersQueue
+        PolicyDocument:
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: events.amazonaws.com
+              Action: sqs:SendMessage
+              Resource: !GetAtt OrdersQueue.Arn
+              Condition:
+                ArnEquals:
+                  aws:SourceArn: !GetAtt OrderToQueueRule.Arn
+
+    # ================================================================
+    #  EVENTBRIDGE PIPE — source → filter → enrich → target
+    # ================================================================
+    # Pipe connects SQS → Lambda (with filtering and enrichment)
+    # OrdersPipe:
+    #   Type: AWS::Pipes::Pipe
+    #   Properties:
+    #     Name: orders-pipe-${self:provider.stage}
+    #     RoleArn: !GetAtt PipeRole.Arn
+    #     Source: !GetAtt OrdersQueue.Arn
+    #     SourceParameters:
+    #       SqsQueueParameters:
+    #         BatchSize: 10
+    #     Filter:
+    #       Filters:
+    #         - Pattern: '{"body": {"eventType": ["ORDER_PLACED"]}}'
+    #     Enrichment: !GetAtt EnrichmentLambdaFunction.Arn
+    #     Target: !Ref TargetStateMachine
+    #     TargetParameters:
+    #       StepFunctionStateMachineParameters:
+    #         InvocationType: FIRE_AND_FORGET  # FIRE_AND_FORGET | REQUEST_RESPONSE
+
+    # ================================================================
+    #  SUPPORTING RESOURCES
+    # ================================================================
+    OrdersQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: eb-orders-queue-${self:provider.stage}
+        VisibilityTimeout: 300
+
+    EventsDLQ:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: eb-events-dlq-${self:provider.stage}
+        MessageRetentionPeriod: 1209600
+
+    # ================================================================
+    #  ARCHIVE — replay historical events (up to 90 days)
+    # ================================================================
+    MyEventBusArchive:
+      Type: AWS::Events::Archive
+      Properties:
+        ArchiveName: ${self:service}-archive-${self:provider.stage}
+        SourceArn: !GetAtt MyEventBus.Arn
+        Description: Archive all events for replay
+        EventPattern:
+          source:
+            - prefix: "my."           # archive all events from "my.*" sources
+        RetentionDays: 30             # 0 = indefinite; max = no hard limit
+
+    # ================================================================
+    #  SCHEMA DISCOVERY — auto-detect event structure
+    # ================================================================
+    MySchemaDiscoverer:
+      Type: AWS::EventSchemas::Discoverer
+      Properties:
+        SourceArn: !GetAtt MyEventBus.Arn
+        Description: Auto-discover schemas from events
+        CrossAccount: false           # true = discover events from other accounts
+
+  Outputs:
+    EventBusName:
+      Value: !Ref MyEventBus
+      Export:
+        Name: ${self:service}-${self:provider.stage}-EventBusName
+    EventBusArn:
+      Value: !GetAtt MyEventBus.Arn
+      Export:
+        Name: ${self:service}-${self:provider.stage}-EventBusArn
+
+custom:
+  schedulerEnabled:
+    dev: true
+    staging: true
+    prod: true

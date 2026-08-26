@@ -1,0 +1,272 @@
+###########################################################
+# Global Docker Image
+###########################################################
+
+image: node:20
+
+###########################################################
+# Services
+###########################################################
+
+services:
+  - mongo:7
+  - redis:7
+
+###########################################################
+# Variables
+###########################################################
+
+variables:
+  NODE_ENV: production
+  APP_NAME: node-backend
+  DOCKER_IMAGE: registry.gitlab.com/company/node-backend
+  DOCKER_DRIVER: overlay2
+  NPM_CACHE: "$CI_PROJECT_DIR/.npm"
+
+###########################################################
+# Pipeline Stages
+###########################################################
+
+stages:
+  - install
+  - lint
+  - test
+  - security
+  - build
+  - docker
+  - deploy_dev
+  - integration
+  - deploy_stage
+  - deploy_prod
+  - cleanup
+
+###########################################################
+# Cache
+###########################################################
+
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - node_modules/
+    - .npm/
+
+###########################################################
+# Before Every Job
+###########################################################
+
+before_script:
+  - echo "Pipeline Started..."
+  - node -v
+  - npm -v
+
+###########################################################
+# After Every Job
+###########################################################
+
+after_script:
+  - echo "Job Finished"
+
+###########################################################
+# INSTALL
+###########################################################
+
+install_dependencies:
+
+  stage: install
+
+  script:
+    - npm ci
+
+  artifacts:
+    paths:
+      - node_modules/
+    expire_in: 1 day
+
+  tags:
+    - docker
+
+###########################################################
+# LINT
+###########################################################
+
+lint:
+
+  stage: lint
+
+  dependencies:
+    - install_dependencies
+
+  script:
+    - npm run lint
+
+  needs:
+    - install_dependencies
+
+###########################################################
+# UNIT TEST
+###########################################################
+
+unit_test:
+
+  stage: test
+
+  dependencies:
+    - install_dependencies
+
+  needs:
+    - lint
+
+  script:
+    - npm test
+
+  artifacts:
+    reports:
+      junit: junit.xml
+
+###########################################################
+# SECURITY SCAN
+###########################################################
+
+security_scan:
+
+  stage: security
+
+  script:
+    - npm audit --audit-level=high
+
+###########################################################
+# BUILD
+###########################################################
+
+build:
+
+  stage: build
+
+  dependencies:
+    - install_dependencies
+
+  needs:
+    - unit_test
+
+  script:
+    - npm run build
+
+  artifacts:
+    paths:
+      - dist/
+
+###########################################################
+# DOCKER BUILD
+###########################################################
+
+docker_build:
+
+  stage: docker
+
+  image: docker:latest
+
+  services:
+    - docker:dind
+
+  before_script:
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+
+  script:
+    - docker build -t $DOCKER_IMAGE:$CI_COMMIT_SHA .
+    - docker push $DOCKER_IMAGE:$CI_COMMIT_SHA
+
+  tags:
+    - docker
+
+  needs:
+    - build
+
+###########################################################
+# DEPLOY DEV
+###########################################################
+
+deploy_dev:
+
+  stage: deploy_dev
+
+  environment:
+    name: development
+    url: https://dev.company.com
+
+  script:
+    - echo "Deploying to DEV"
+    - kubectl apply -f k8s/dev.yaml
+
+  only:
+    - develop
+
+###########################################################
+# INTEGRATION TEST
+###########################################################
+
+integration_test:
+
+  stage: integration
+
+  needs:
+    - deploy_dev
+
+  script:
+    - npm run integration-test
+
+###########################################################
+# STAGING
+###########################################################
+
+deploy_stage:
+
+  stage: deploy_stage
+
+  environment:
+    name: staging
+    url: https://stage.company.com
+
+  script:
+    - echo "Deploying to STAGING"
+    - kubectl apply -f k8s/stage.yaml
+
+  only:
+    - release/*
+
+###########################################################
+# PRODUCTION
+###########################################################
+
+deploy_production:
+
+  stage: deploy_prod
+
+  environment:
+    name: production
+    url: https://company.com
+
+  needs:
+    - deploy_stage
+
+  script:
+    - echo "Deploying to Production"
+    - kubectl apply -f k8s/prod.yaml
+
+  when: manual
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+###########################################################
+# CLEANUP
+###########################################################
+
+cleanup:
+
+  stage: cleanup
+
+  script:
+    - docker image prune -af
+
+  except:
+    - schedules

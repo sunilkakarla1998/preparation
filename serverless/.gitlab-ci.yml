@@ -1,0 +1,515 @@
+# ==============================================================================
+# .gitlab-ci.yml — GitLab CI/CD Pipeline for Lambda via Serverless Framework
+# ==============================================================================
+#
+# PIPELINE STAGES (in order):
+#   1. validate    — lint YAML, check serverless config, security scan
+#   2. test        — unit tests + code coverage
+#   3. build       — package Lambda zip, cache node_modules
+#   4. deploy:dev  — deploy to dev on every push to 'develop' branch
+#   5. deploy:staging — deploy to staging on merge to 'main'
+#   6. smoke-test  — hit live endpoints after deployment
+#   7. deploy:prod — deploy to production (manual gate required)
+#   8. rollback    — auto-triggered if smoke-test fails (or manually)
+#
+# BRANCH → ENVIRONMENT MAPPING:
+#   feature/*  → no deploy (validate + test only)
+#   develop    → dev environment (auto-deploy)
+#   main       → staging (auto) → prod (manual)
+#   tags (v*)  → prod (manual)
+#
+# ROLLBACK STRATEGY:
+#   Serverless stores every deployment as a versioned CloudFormation stack
+#   + versioned Lambda functions. Rollback calls:
+#     serverless rollback --timestamp <previous-deployment-timestamp>
+#   which re-deploys the previous CloudFormation stack and Lambda versions.
+#
+# REQUIRED CI/CD VARIABLES (set in GitLab → Settings → CI/CD → Variables):
+#   AWS_ACCESS_KEY_ID         — IAM user key (CI deployer)
+#   AWS_SECRET_ACCESS_KEY     — IAM user secret
+#   AWS_DEFAULT_REGION        — e.g. ap-south-2
+#   SLACK_WEBHOOK_URL         — (optional) Slack notifications
+#   SONAR_TOKEN               — (optional) SonarQube code quality
+# ==============================================================================
+
+# ── Global image ──────────────────────────────────────────────────────────────
+# Node 20 LTS — matches Lambda runtime nodejs20.x
+image: node:20-alpine
+
+# ── Stages ────────────────────────────────────────────────────────────────────
+stages:
+  - validate
+  - test
+  - build
+  - deploy-dev
+  - smoke-test-dev
+  - deploy-staging
+  - smoke-test-staging
+  - deploy-prod
+  - rollback             # manual or auto-triggered
+
+# ── Global variables ──────────────────────────────────────────────────────────
+variables:
+  # Serverless
+  SLS_BINARY: ./node_modules/.bin/serverless
+  SLS_CONFIG: serverless.yml
+
+  # AWS region from CI variable (override per job if needed)
+  AWS_REGION: ${AWS_DEFAULT_REGION}
+
+  # Deployment artifact directory
+  ARTIFACT_DIR: .serverless
+
+  # Rollback state file (stores last successful deployment timestamps)
+  ROLLBACK_STATE_FILE: .rollback-state.json
+
+  # Disable Serverless telemetry in CI
+  SLS_TELEMETRY_DISABLED: "1"
+  # Disable Serverless update notifications
+  SLS_NOTIFICATIONS_MODE: "off"
+
+  # Node / npm optimisation
+  NODE_ENV: production
+  npm_config_cache: ${CI_PROJECT_DIR}/.npm
+
+# ── Cache ─────────────────────────────────────────────────────────────────────
+# node_modules is cached per branch to speed up installs.
+# Key includes package-lock.json hash so it invalidates on dep changes.
+.node_cache: &node_cache
+  cache:
+    key:
+      files:
+        - package-lock.json
+      prefix: node-${CI_COMMIT_REF_SLUG}
+    paths:
+      - node_modules/
+      - .npm/
+    policy: pull-push     # pull existing cache, push updated cache after job
+
+# ── Before script: install deps + configure AWS ──────────────────────────────
+.install_deps: &install_deps
+  before_script:
+    - apk add --no-cache curl jq bash aws-cli   # alpine packages
+    - node --version && npm --version
+    - npm ci --prefer-offline                    # clean install (respects lockfile)
+    - echo "Pipeline for commit ${CI_COMMIT_SHORT_SHA} on branch ${CI_COMMIT_REF_NAME}"
+    # Configure AWS credentials from CI variables
+    - aws configure set aws_access_key_id     ${AWS_ACCESS_KEY_ID}
+    - aws configure set aws_secret_access_key ${AWS_SECRET_ACCESS_KEY}
+    - aws configure set default.region         ${AWS_DEFAULT_REGION}
+    # Verify AWS connectivity
+    - aws sts get-caller-identity
+
+# ── Notification helper ───────────────────────────────────────────────────────
+# Sends Slack message. $1=message, $2=color (good|warning|danger)
+.notify_slack: &notify_slack |
+  if [ -n "$SLACK_WEBHOOK_URL" ]; then
+    curl -s -X POST "$SLACK_WEBHOOK_URL" \
+      -H 'Content-type: application/json' \
+      --data "{
+        \"attachments\": [{
+          \"color\": \"$2\",
+          \"title\": \"Lambda Deployment — $CI_PROJECT_NAME\",
+          \"text\": \"$1\",
+          \"fields\": [
+            {\"title\": \"Branch\",   \"value\": \"$CI_COMMIT_REF_NAME\",   \"short\": true},
+            {\"title\": \"Commit\",   \"value\": \"$CI_COMMIT_SHORT_SHA\",   \"short\": true},
+            {\"title\": \"Pipeline\", \"value\": \"$CI_PIPELINE_URL\",       \"short\": false}
+          ]
+        }]
+      }"
+  fi
+
+# ==============================================================================
+# STAGE 1 — VALIDATE
+# ==============================================================================
+
+# ── 1a. Lint: check YAML/JS syntax ────────────────────────────────────────────
+lint:
+  stage: validate
+  <<: *node_cache
+  before_script:
+    - npm ci --prefer-offline
+  script:
+    - echo "=== Running ESLint ==="
+    # Install eslint if not in package.json (add to devDeps in real project)
+    - npx eslint "**/*.js" --ext .js --ignore-pattern node_modules/ || true
+    - echo "=== Validating serverless.yml syntax ==="
+    # serverless print validates and resolves the config without deploying
+    - ${SLS_BINARY} print --stage dev 2>&1 | head -50
+    - echo "=== YAML lint ==="
+    - npx js-yaml serverless.yml > /dev/null && echo "serverless.yml is valid YAML"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+  allow_failure: false
+
+# ── 1b. Security scan: check for secrets / vulnerable packages ────────────────
+security-scan:
+  stage: validate
+  <<: *node_cache
+  before_script:
+    - npm ci --prefer-offline
+  script:
+    - echo "=== npm audit (high severity) ==="
+    # Fail only on high/critical vulnerabilities
+    - npm audit --audit-level=high || true
+    - echo "=== Checking for hardcoded secrets ==="
+    # Simple grep for obvious secret patterns (no real gitleaks in alpine)
+    - |
+      if grep -rE "(AWS_SECRET|aws_secret_access_key|password\s*=\s*[\"'][^\"']{8,})" \
+           --include="*.js" --include="*.json" \
+           --exclude-dir=node_modules . ; then
+        echo "⚠ Possible hardcoded secrets found — review above matches"
+        exit 1
+      else
+        echo "✓ No obvious hardcoded secrets found"
+      fi
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  allow_failure: true   # warn but don't block pipeline on false positives
+
+# ── 1c. Validate serverless package (dry-run) ─────────────────────────────────
+validate-package:
+  stage: validate
+  <<: *node_cache
+  <<: *install_deps
+  script:
+    - echo "=== Serverless package (dry-run) ==="
+    # --package creates the zip without deploying — validates handler paths exist
+    - ${SLS_BINARY} package --stage dev
+    - echo "=== Checking artifact size ==="
+    - |
+      ZIP_SIZE=$(du -sh ${ARTIFACT_DIR}/*.zip 2>/dev/null | cut -f1 || echo "unknown")
+      echo "Deployment package size: ${ZIP_SIZE}"
+      # Warn if package > 50 MB (Lambda limit is 250 MB unzipped)
+      ZIP_BYTES=$(find ${ARTIFACT_DIR} -name "*.zip" -printf '%s' 2>/dev/null || echo "0")
+      if [ "${ZIP_BYTES:-0}" -gt 52428800 ]; then
+        echo "⚠ WARNING: Package > 50 MB — consider using layers or tree-shaking"
+      fi
+  artifacts:
+    paths:
+      - .serverless/
+    expire_in: 1 hour
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+# ==============================================================================
+# STAGE 2 — TEST
+# ==============================================================================
+
+unit-tests:
+  stage: test
+  <<: *node_cache
+  before_script:
+    - npm ci --prefer-offline
+  script:
+    - echo "=== Running unit tests ==="
+    - npm test
+    # Coverage report (requires jest --coverage in package.json test script)
+    # - npm run test:coverage
+  coverage: '/Statements\s*:\s*(\d+\.?\d*)%/'  # parse coverage from jest output
+  artifacts:
+    # Publish test results to GitLab test report (shows in MR sidebar)
+    reports:
+      junit: test-results/junit.xml          # if jest-junit reporter is configured
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage/cobertura-coverage.xml
+    paths:
+      - coverage/
+    expire_in: 7 days
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# ==============================================================================
+# STAGE 3 — BUILD
+# ==============================================================================
+
+build:
+  stage: build
+  <<: *node_cache
+  <<: *install_deps
+  script:
+    - echo "=== Building deployment package ==="
+    # Package for staging/prod — reuse dev package if branches match
+    - ${SLS_BINARY} package --stage ${DEPLOY_STAGE:-dev}
+    - echo "=== Listing package contents ==="
+    - ls -lah .serverless/
+    # Store current deployment state for rollback comparison
+    - |
+      echo "{
+        \"commitSha\": \"${CI_COMMIT_SHA}\",
+        \"commitRef\": \"${CI_COMMIT_REF_NAME}\",
+        \"pipelineId\": \"${CI_PIPELINE_ID}\",
+        \"builtAt\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"
+      }" > ${ROLLBACK_STATE_FILE}
+  variables:
+    DEPLOY_STAGE: dev
+  artifacts:
+    name: lambda-package-${CI_COMMIT_SHORT_SHA}
+    paths:
+      - .serverless/
+      - ${ROLLBACK_STATE_FILE}
+    expire_in: 7 days         # keep artifact for 7 days (rollback window)
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+/'
+
+# ==============================================================================
+# STAGE 4 — DEPLOY DEV
+# ==============================================================================
+
+deploy-dev:
+  stage: deploy-dev
+  <<: *node_cache
+  <<: *install_deps
+  environment:
+    name: development
+    url: ${DEV_API_URL}             # set this variable in GitLab CI/CD settings
+  variables:
+    DEPLOY_STAGE: dev
+  script:
+    - chmod +x scripts/deploy.sh
+    - bash scripts/deploy.sh dev
+  after_script:
+    # Send Slack notification regardless of job result
+    - |
+      if [ "$CI_JOB_STATUS" = "success" ]; then
+        MESSAGE="✅ *Dev deployment succeeded* | ${CI_COMMIT_SHORT_SHA} — ${CI_COMMIT_TITLE}"
+        COLOR="good"
+      else
+        MESSAGE="❌ *Dev deployment FAILED* | ${CI_COMMIT_SHORT_SHA} — ${CI_COMMIT_TITLE}"
+        COLOR="danger"
+      fi
+    - *notify_slack
+  dependencies:
+    - build
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+  allow_failure: false
+
+# ==============================================================================
+# STAGE 5 — SMOKE TESTS DEV
+# ==============================================================================
+
+smoke-test-dev:
+  stage: smoke-test-dev
+  <<: *node_cache
+  before_script:
+    - apk add --no-cache curl jq bash
+  variables:
+    DEPLOY_STAGE: dev
+    API_BASE_URL: ${DEV_API_URL}
+  script:
+    - chmod +x scripts/smoke-test.sh
+    - bash scripts/smoke-test.sh dev
+  dependencies:
+    - deploy-dev
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+  # If smoke tests fail → trigger rollback automatically
+  allow_failure: false
+
+# Automatic rollback if dev smoke tests fail
+rollback-dev-on-failure:
+  stage: smoke-test-dev           # runs in same stage, after smoke-test-dev fails
+  <<: *node_cache
+  <<: *install_deps
+  variables:
+    DEPLOY_STAGE: dev
+  script:
+    - chmod +x scripts/rollback.sh
+    - bash scripts/rollback.sh dev
+  dependencies:
+    - deploy-dev
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+      when: on_failure             # ← only runs when smoke-test-dev fails
+  allow_failure: true
+
+# ==============================================================================
+# STAGE 6 — DEPLOY STAGING
+# ==============================================================================
+
+deploy-staging:
+  stage: deploy-staging
+  <<: *node_cache
+  <<: *install_deps
+  environment:
+    name: staging
+    url: ${STAGING_API_URL}
+  variables:
+    DEPLOY_STAGE: staging
+  script:
+    - chmod +x scripts/deploy.sh
+    - bash scripts/deploy.sh staging
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" = "success" ]; then
+        MESSAGE="✅ *Staging deployment succeeded* | ${CI_COMMIT_SHORT_SHA}"
+        COLOR="good"
+      else
+        MESSAGE="❌ *Staging deployment FAILED* | ${CI_COMMIT_SHORT_SHA}"
+        COLOR="danger"
+      fi
+    - *notify_slack
+  dependencies:
+    - build
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  allow_failure: false
+
+# ==============================================================================
+# STAGE 7 — SMOKE TESTS STAGING
+# ==============================================================================
+
+smoke-test-staging:
+  stage: smoke-test-staging
+  before_script:
+    - apk add --no-cache curl jq bash
+  variables:
+    DEPLOY_STAGE: staging
+    API_BASE_URL: ${STAGING_API_URL}
+  script:
+    - chmod +x scripts/smoke-test.sh
+    - bash scripts/smoke-test.sh staging
+  dependencies:
+    - deploy-staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  allow_failure: false
+
+rollback-staging-on-failure:
+  stage: smoke-test-staging
+  <<: *node_cache
+  <<: *install_deps
+  variables:
+    DEPLOY_STAGE: staging
+  script:
+    - chmod +x scripts/rollback.sh
+    - bash scripts/rollback.sh staging
+  dependencies:
+    - deploy-staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_failure
+  allow_failure: true
+
+# ==============================================================================
+# STAGE 8 — DEPLOY PROD  (manual gate)
+# ==============================================================================
+
+deploy-prod:
+  stage: deploy-prod
+  <<: *node_cache
+  <<: *install_deps
+  environment:
+    name: production
+    url: ${PROD_API_URL}
+  variables:
+    DEPLOY_STAGE: prod
+  script:
+    - chmod +x scripts/deploy.sh
+    - bash scripts/deploy.sh prod
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" = "success" ]; then
+        MESSAGE="🚀 *Production deployment succeeded* | ${CI_COMMIT_SHORT_SHA} — ${CI_COMMIT_TITLE}"
+        COLOR="good"
+      else
+        MESSAGE="🔥 *Production deployment FAILED* | ${CI_COMMIT_SHORT_SHA} — rolling back!"
+        COLOR="danger"
+      fi
+    - *notify_slack
+  dependencies:
+    - build
+  rules:
+    # Only deploy to prod from main branch — requires manual trigger
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+      allow_failure: false
+    # Also allow deploying from version tags (v1.2.3)
+    - if: '$CI_COMMIT_TAG =~ /^v\d+/'
+      when: manual
+      allow_failure: false
+
+# ==============================================================================
+# STAGE 9 — ROLLBACK  (manual or auto-triggered)
+# ==============================================================================
+
+# ── Manual rollback for any environment ───────────────────────────────────────
+# Trigger via GitLab UI: CI/CD → Pipelines → Run Pipeline
+# Set variable ROLLBACK_ENV=prod (or dev / staging)
+manual-rollback:
+  stage: rollback
+  <<: *node_cache
+  <<: *install_deps
+  environment:
+    name: ${ROLLBACK_ENV}
+  variables:
+    ROLLBACK_ENV: prod              # override via UI: set ROLLBACK_ENV=dev
+    DEPLOY_STAGE: ${ROLLBACK_ENV}
+  script:
+    - chmod +x scripts/rollback.sh
+    - bash scripts/rollback.sh ${ROLLBACK_ENV}
+  after_script:
+    - |
+      MESSAGE="⏪ *Manual rollback executed* on \`${ROLLBACK_ENV}\` | By ${GITLAB_USER_LOGIN}"
+      COLOR="warning"
+    - *notify_slack
+  rules:
+    # Only available on main branch, requires manual trigger
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+      allow_failure: true
+  # Require approval from a maintainer before running in production
+  # (GitLab EE: use protected environments + approval rules)
+
+# ── Auto-rollback after production smoke test failure ─────────────────────────
+rollback-prod-on-failure:
+  stage: rollback
+  <<: *node_cache
+  <<: *install_deps
+  variables:
+    DEPLOY_STAGE: prod
+  script:
+    - chmod +x scripts/rollback.sh
+    - bash scripts/rollback.sh prod
+  after_script:
+    - |
+      MESSAGE="🔥 *AUTO-ROLLBACK triggered on production* | Pipeline ${CI_PIPELINE_ID} failed"
+      COLOR="danger"
+    - *notify_slack
+  dependencies:
+    - deploy-prod
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_failure
+  allow_failure: true
+
+# ==============================================================================
+# BONUS — MR (Merge Request) pipeline: validate + test only
+# ==============================================================================
+# These jobs run automatically on every MR — no deployment.
+mr-validate:
+  stage: validate
+  before_script:
+    - npm ci --prefer-offline
+  script:
+    - echo "=== MR validation: lint + serverless print ==="
+    - ${SLS_BINARY} print --stage dev 2>&1 | head -20
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+mr-tests:
+  stage: test
+  before_script:
+    - npm ci --prefer-offline
+  script:
+    - npm test
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'

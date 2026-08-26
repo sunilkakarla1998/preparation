@@ -1,0 +1,13 @@
+{
+  "name": "redis-cache-module",
+  "version": "1.0.0",
+  "description": "Full Redis CRUD + Cache-Aside module for Node.js",
+  "main": "index.js",
+  "scripts": {
+    "demo": "node demo.js"
+  },
+  "dependencies": {
+    "@upstash/redis": "^1.38.2",
+    "ioredis": "^5.11.1"
+  }
+}

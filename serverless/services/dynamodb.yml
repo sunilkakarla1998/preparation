@@ -1,0 +1,353 @@
+# ==============================================================
+# dynamodb.yml — AWS DynamoDB: ALL table configurations
+# ==============================================================
+# DynamoDB is a fully managed NoSQL key-value + document DB.
+# No servers to manage, auto-scales, single-digit ms latency.
+#
+# KEY CONCEPTS:
+#   Partition Key (HASH)  — determines which shard stores the item
+#   Sort Key (RANGE)      — optional; enables range queries within a partition
+#   GSI  — Global Secondary Index: query on non-PK attributes
+#   LSI  — Local Secondary Index:  alternate sort key, same partition key
+#   TTL  — automatically expire items (no cost)
+#   Streams — CDC (Change Data Capture) feed to Lambda
+#
+# Deploy:  serverless deploy --config services/dynamodb.yml
+# ==============================================================
+
+service: dynamodb-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - dynamodb:Query
+            - dynamodb:Scan
+            - dynamodb:GetItem
+            - dynamodb:PutItem
+            - dynamodb:UpdateItem
+            - dynamodb:DeleteItem
+            - dynamodb:BatchGetItem
+            - dynamodb:BatchWriteItem
+            - dynamodb:TransactGetItems
+            - dynamodb:TransactWriteItems
+            - dynamodb:DescribeTable
+            - dynamodb:DescribeStream
+            - dynamodb:GetRecords
+            - dynamodb:GetShardIterator
+            - dynamodb:ListStreams
+          Resource:
+            - !GetAtt UsersTable.Arn
+            - !Sub "${UsersTable.Arn}/index/*"   # GSI permissions
+            - !GetAtt OrdersTable.Arn
+            - !Sub "${OrdersTable.Arn}/index/*"
+
+functions:
+  # Lambda to demonstrate stream processing
+  streamProcessor:
+    handler: src/handlers/stream.handler
+    events:
+      - stream:
+          type: dynamodb
+          arn: !GetAtt UsersTable.StreamArn
+          batchSize: 100
+          startingPosition: LATEST
+          bisectBatchOnFunctionError: true
+          functionResponseType: ReportBatchItemFailures
+          maximumRetryAttempts: 3
+
+resources:
+  Resources:
+
+    # ================================================================
+    #  TABLE 1 — Simple key-value (partition key only)
+    # ================================================================
+    SessionsTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: sessions-${self:provider.stage}
+
+        # ── Billing mode ─────────────────────────────────────────
+        # PAY_PER_REQUEST — on-demand; scales instantly, pay per read/write unit
+        # PROVISIONED     — set RCU/WCU manually; cheaper at predictable load
+        BillingMode: PAY_PER_REQUEST
+
+        # ── Key schema ───────────────────────────────────────────
+        AttributeDefinitions:
+          - AttributeName: sessionId
+            AttributeType: S      # S = String | N = Number | B = Binary
+        KeySchema:
+          - AttributeName: sessionId
+            KeyType: HASH         # HASH = partition key
+
+        # ── TTL — auto-expire items at no extra cost ──────────────
+        # Store epoch timestamp in "expiresAt" and DynamoDB deletes it automatically.
+        TimeToLiveSpecification:
+          AttributeName: expiresAt
+          Enabled: true
+
+        # ── Point-in-Time Recovery (PITR) ────────────────────────
+        # Continuous backup; restore to any second in last 35 days.
+        PointInTimeRecoverySpecification:
+          PointInTimeRecoveryEnabled: true
+
+        # ── Encryption at rest ───────────────────────────────────
+        SSESpecification:
+          SSEEnabled: true
+          SSEType: KMS             # KMS | AES256 (default = AES256)
+          # KMSMasterKeyId: alias/my-key  # custom KMS key
+
+        Tags:
+          - Key: Environment
+            Value: ${self:provider.stage}
+
+    # ================================================================
+    #  TABLE 2 — Composite key (partition + sort key)
+    # ================================================================
+    OrdersTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: orders-${self:provider.stage}
+        BillingMode: PAY_PER_REQUEST
+
+        AttributeDefinitions:
+          - AttributeName: customerId    # partition key
+            AttributeType: S
+          - AttributeName: orderId       # sort key
+            AttributeType: S
+          - AttributeName: status        # used in GSI
+            AttributeType: S
+          - AttributeName: createdAt     # used in GSI sort key
+            AttributeType: S
+
+        KeySchema:
+          - AttributeName: customerId
+            KeyType: HASH
+          - AttributeName: orderId       # sort key enables: query all orders per customer
+            KeyType: RANGE
+
+        # ── Global Secondary Indexes (GSI) ───────────────────────
+        # Query data by attributes other than the table's primary key.
+        # Each GSI is essentially a separate (projected) table with its own PK.
+        GlobalSecondaryIndexes:
+
+          # GSI 1 — Query orders by status
+          - IndexName: StatusCreatedAtIndex
+            KeySchema:
+              - AttributeName: status
+                KeyType: HASH
+              - AttributeName: createdAt   # sort key within status partition
+                KeyType: RANGE
+            Projection:
+              ProjectionType: ALL          # ALL | KEYS_ONLY | INCLUDE
+              # NonKeyAttributes:          # only used with INCLUDE
+              #   - totalAmount
+              #   - itemCount
+            # ProvisionedThroughput:       # only needed if BillingMode is PROVISIONED
+            #   ReadCapacityUnits: 5
+            #   WriteCapacityUnits: 5
+
+          # GSI 2 — Query by orderId globally (no partition key needed)
+          - IndexName: OrderIdIndex
+            KeySchema:
+              - AttributeName: orderId
+                KeyType: HASH
+            Projection:
+              ProjectionType: KEYS_ONLY    # only PK + GSI keys stored (cheapest)
+
+        # ── DynamoDB Streams ─────────────────────────────────────
+        # Emits a record for every item change (INSERT/MODIFY/REMOVE).
+        # Use to fan-out events, replicate data, or trigger downstream processing.
+        StreamSpecification:
+          StreamViewType: NEW_AND_OLD_IMAGES
+          # NEW_IMAGE        — item after change
+          # OLD_IMAGE        — item before change
+          # NEW_AND_OLD_IMAGES — both (most common; needed for diff logic)
+          # KEYS_ONLY        — only PK attributes (smallest payload)
+
+        TimeToLiveSpecification:
+          AttributeName: ttl
+          Enabled: true
+
+        PointInTimeRecoverySpecification:
+          PointInTimeRecoveryEnabled: true
+
+        Tags:
+          - Key: Environment
+            Value: ${self:provider.stage}
+
+    # ================================================================
+    #  TABLE 3 — PROVISIONED capacity with auto-scaling
+    # ================================================================
+    ProductsTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: products-${self:provider.stage}
+        BillingMode: PROVISIONED    # manually set RCU/WCU
+
+        ProvisionedThroughput:
+          ReadCapacityUnits: 5      # 1 RCU = 1 strongly consistent read of 4KB/s
+          WriteCapacityUnits: 5     # 1 WCU = 1 write of 1KB/s
+
+        AttributeDefinitions:
+          - AttributeName: productId
+            AttributeType: S
+          - AttributeName: category
+            AttributeType: S
+          - AttributeName: price
+            AttributeType: N        # Number type
+
+        KeySchema:
+          - AttributeName: productId
+            KeyType: HASH
+
+        # ── Local Secondary Index (LSI) ──────────────────────────
+        # Same partition key as table, different sort key.
+        # Must be defined at table creation — CANNOT be added later.
+        # Max 5 LSIs per table.
+        LocalSecondaryIndexes:
+          - IndexName: CategoryPriceIndex
+            KeySchema:
+              - AttributeName: productId   # must match table partition key
+                KeyType: HASH
+              - AttributeName: price       # alternate sort key
+                KeyType: RANGE
+            Projection:
+              ProjectionType: ALL
+
+        GlobalSecondaryIndexes:
+          - IndexName: CategoryIndex
+            KeySchema:
+              - AttributeName: category
+                KeyType: HASH
+              - AttributeName: price
+                KeyType: RANGE
+            Projection:
+              ProjectionType: ALL
+            ProvisionedThroughput:
+              ReadCapacityUnits: 5
+              WriteCapacityUnits: 5
+
+    # ── Auto-Scaling for PROVISIONED tables ─────────────────────
+    # Dynamically adjust capacity based on utilisation (target 70%)
+    ProductsTableScalingRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: application-autoscaling.amazonaws.com
+              Action: sts:AssumeRole
+        Policies:
+          - PolicyName: DynamoDBAutoScaling
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - dynamodb:DescribeTable
+                    - dynamodb:UpdateTable
+                    - cloudwatch:PutMetricAlarm
+                    - cloudwatch:DescribeAlarms
+                    - cloudwatch:DeleteAlarms
+                  Resource: "*"
+
+    ProductsReadScalingTarget:
+      Type: AWS::ApplicationAutoScaling::ScalableTarget
+      Properties:
+        MaxCapacity: 100
+        MinCapacity: 5
+        ResourceId: !Sub "table/${ProductsTable}"
+        RoleARN: !GetAtt ProductsTableScalingRole.Arn
+        ScalableDimension: dynamodb:table:ReadCapacityUnits
+        ServiceNamespace: dynamodb
+
+    ProductsReadScalingPolicy:
+      Type: AWS::ApplicationAutoScaling::ScalingPolicy
+      Properties:
+        PolicyName: ReadAutoScaling
+        PolicyType: TargetTrackingScaling
+        ScalingTargetId: !Ref ProductsReadScalingTarget
+        TargetTrackingScalingPolicyConfiguration:
+          TargetValue: 70.0          # scale out when utilisation > 70%
+          PredefinedMetricSpecification:
+            PredefinedMetricType: DynamoDBReadCapacityUtilization
+
+    # ================================================================
+    #  TABLE 4 — Global Table (multi-region active-active replication)
+    # ================================================================
+    # GlobalTable:
+    #   Type: AWS::DynamoDB::GlobalTable
+    #   Properties:
+    #     TableName: global-table-${self:provider.stage}
+    #     BillingMode: PAY_PER_REQUEST
+    #     AttributeDefinitions:
+    #       - AttributeName: id
+    #         AttributeType: S
+    #     KeySchema:
+    #       - AttributeName: id
+    #         KeyType: HASH
+    #     StreamSpecification:
+    #       StreamViewType: NEW_AND_OLD_IMAGES
+    #     Replicas:
+    #       - Region: ap-south-1
+    #         PointInTimeRecoverySpecification:
+    #           PointInTimeRecoveryEnabled: true
+    #       - Region: us-east-1
+    #       - Region: eu-west-1
+
+    # ================================================================
+    #  TABLE 5 — Users with composite PK + streams
+    # ================================================================
+    UsersTable:
+      Type: AWS::DynamoDB::Table
+      # DeletionPolicy prevents accidental deletion of the table on stack removal
+      DeletionPolicy: Retain        # Retain | Delete | Snapshot
+      UpdateReplacePolicy: Retain
+      Properties:
+        TableName: users-${self:provider.stage}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: userId
+            AttributeType: S
+          - AttributeName: email
+            AttributeType: S
+        KeySchema:
+          - AttributeName: userId
+            KeyType: HASH
+        GlobalSecondaryIndexes:
+          - IndexName: EmailIndex
+            KeySchema:
+              - AttributeName: email
+                KeyType: HASH
+            Projection:
+              ProjectionType: ALL
+        StreamSpecification:
+          StreamViewType: NEW_AND_OLD_IMAGES
+        PointInTimeRecoverySpecification:
+          PointInTimeRecoveryEnabled: true
+        SSESpecification:
+          SSEEnabled: true
+
+  Outputs:
+    UsersTableName:
+      Value: !Ref UsersTable
+      Export:
+        Name: ${self:service}-${self:provider.stage}-UsersTableName
+    UsersTableArn:
+      Value: !GetAtt UsersTable.Arn
+      Export:
+        Name: ${self:service}-${self:provider.stage}-UsersTableArn
+    OrdersTableName:
+      Value: !Ref OrdersTable
+      Export:
+        Name: ${self:service}-${self:provider.stage}-OrdersTableName

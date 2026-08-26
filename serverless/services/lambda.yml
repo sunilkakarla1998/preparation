@@ -1,0 +1,425 @@
+# ==============================================================
+# lambda.yml — AWS Lambda: ALL configurations reference
+# ==============================================================
+# Deploy:  serverless deploy --config services/lambda.yml
+# Remove:  serverless remove --config services/lambda.yml
+# Invoke:  serverless invoke -f myFunction --config services/lambda.yml
+# Logs:    serverless logs -f myFunction --config services/lambda.yml
+# ==============================================================
+
+service: lambda-reference
+
+# ----------------------------------------------------------
+# PROVIDER — global settings applied to ALL Lambda functions
+# ----------------------------------------------------------
+provider:
+  name: aws
+  runtime: nodejs20.x         # nodejs20.x | nodejs18.x | python3.12 | java21 | go1.x | ruby3.3
+  region: ap-south-1          # AWS region to deploy into
+  stage: ${opt:stage, 'dev'}  # override via: serverless deploy --stage prod
+  memorySize: 256             # default memory for all functions (128–10240 MB); affects CPU too
+  timeout: 29                 # default timeout seconds (max 900 for async; 29 for API Gateway)
+  architecture: x86_64        # x86_64 | arm64 (arm64 = Graviton2, ~20% cheaper + faster)
+  logRetentionInDays: 14      # CloudWatch log retention (1,3,5,7,14,30,60,90,120,150,180,365)
+
+  # ── Environment variables (available as process.env.VAR) ──
+  environment:
+    STAGE: ${self:provider.stage}
+    APP_NAME: ${self:service}
+    DB_HOST: ${ssm:/myapp/${self:provider.stage}/db-host}        # SSM Parameter Store
+    DB_PASS: ${ssm:/myapp/${self:provider.stage}/db-pass~true}   # ~true = decrypt SecureString
+    SECRET_ARN: !Ref MySecret                                    # reference a resource defined below
+    NODE_OPTIONS: "--enable-source-maps"
+
+  # ── IAM permissions for all functions ─────────────────────
+  iam:
+    role:
+      # Attach AWS-managed policies
+      managedPolicies:
+        - arn:aws:iam::aws:policy/AmazonDynamoDBFullAccess
+      # Inline policy statements
+      statements:
+        - Effect: Allow
+          Action:
+            - s3:GetObject
+            - s3:PutObject
+            - s3:DeleteObject
+          Resource:
+            - arn:aws:s3:::my-bucket-${self:provider.stage}/*
+        - Effect: Allow
+          Action:
+            - sqs:SendMessage
+            - sqs:ReceiveMessage
+            - sqs:DeleteMessage
+            - sqs:GetQueueAttributes
+          Resource:
+            - !GetAtt MyQueue.Arn
+        - Effect: Allow
+          Action:
+            - secretsmanager:GetSecretValue
+          Resource:
+            - !Ref MySecret
+        - Effect: Allow
+          Action:
+            - xray:PutTraceSegments
+            - xray:PutTelemetryRecords
+          Resource: "*"
+
+  # ── VPC configuration (place Lambda inside a private VPC) ──
+  # Needed when Lambda must reach RDS, ElastiCache, or other VPC resources.
+  vpc:
+    securityGroupIds:
+      - sg-0abc12345def67890    # security group that allows outbound to RDS/Redis
+    subnetIds:
+      - subnet-0abc12345def6789 # private subnets (multi-AZ recommended)
+      - subnet-0123456789abcdef
+
+  # ── AWS X-Ray distributed tracing ─────────────────────────
+  tracing:
+    lambda: true   # Active | PassThrough | true (alias for Active)
+    apiGateway: true
+
+  # ── Lambda Insights (enhanced CloudWatch metrics) ──────────
+  # Requires the Lambda Insights layer (see layers section)
+  lambdaInsights: true
+
+  # ── Tags applied to all CloudFormation resources ──────────
+  tags:
+    Project: my-project
+    Owner: team-backend
+    CostCenter: eng-001
+
+  # ── CloudFormation stack tags ──────────────────────────────
+  stackTags:
+    ManagedBy: Serverless-Framework
+
+  # ── Deployment bucket (where .zip artifacts are stored) ───
+  deploymentBucket:
+    name: my-deployment-bucket-${self:provider.stage}
+    serverSideEncryption: AES256  # AES256 | aws:kms
+    versioning: true
+
+# ----------------------------------------------------------
+# PACKAGE — controls what gets zipped and uploaded
+# ----------------------------------------------------------
+package:
+  # individually: true  → each function gets its own zip (smaller, faster cold starts)
+  individually: false
+  patterns:
+    - '!node_modules/.bin/**'
+    - '!test/**'
+    - '!*.test.js'
+    - '!*.md'
+    - '!.env*'
+
+# ----------------------------------------------------------
+# LAYERS — shared code/deps across functions (max 5 per fn)
+# ----------------------------------------------------------
+layers:
+  # Define a layer — zip of /nodejs/node_modules (runtime deps)
+  sharedUtils:
+    path: layers/shared         # local path to layer contents
+    name: ${self:service}-shared-utils-${self:provider.stage}
+    description: Shared utilities (lodash, axios, etc.)
+    compatibleRuntimes:
+      - nodejs20.x
+      - nodejs18.x
+    compatibleArchitectures:
+      - x86_64
+      - arm64
+    retain: false               # false = delete old layer versions on deploy
+
+# ----------------------------------------------------------
+# FUNCTIONS
+# ----------------------------------------------------------
+functions:
+
+  # ── 1. HTTP API Gateway trigger (v2, lower latency, cheaper) ──
+  httpApiHandler:
+    handler: src/handlers/http.handler
+    description: Handles HTTP API requests
+    memorySize: 512             # override provider default
+    timeout: 29                 # API Gateway max = 29s (REST) or 29s (HTTP API)
+    runtime: nodejs20.x
+    architecture: arm64         # Graviton — better price/perf for CPU-bound workloads
+
+    layers:
+      - !Ref SharedUtilsLambdaLayer             # reference layer defined above
+      # - arn:aws:lambda:ap-south-1:580247275435:layer:LambdaInsightsExtension:53  # Lambda Insights
+
+    environment:
+      HANDLER_TYPE: http
+
+    # Provisioned Concurrency — pre-warm N instances (eliminates cold starts)
+    # Billed even when idle. Use for latency-sensitive production APIs.
+    provisionedConcurrency: 2
+
+    # Reserved Concurrency — hard cap on simultaneous executions.
+    # Set to 0 to disable a function without removing it.
+    # reservedConcurrency: 100
+
+    # Destinations — where to send async invocation results
+    destinations:
+      onSuccess: arn:aws:sns:ap-south-1:123456789:success-topic
+      onFailure: arn:aws:sqs:ap-south-1:123456789:failure-queue
+
+    events:
+      - httpApi:
+          path: /users
+          method: GET
+          # authorizer:
+          #   name: cognitoAuthorizer   # JWT authorizer defined in httpApi section
+      - httpApi:
+          path: /users/{userId}
+          method: GET
+      - httpApi:
+          path: /users
+          method: POST
+      - httpApi:
+          path: /users/{userId}
+          method: PUT
+      - httpApi:
+          path: /users/{userId}
+          method: DELETE
+
+  # ── 2. REST API Gateway trigger (v1, more features: usage plans, API keys) ──
+  restApiHandler:
+    handler: src/handlers/rest.handler
+    events:
+      - http:
+          path: /items
+          method: GET
+          cors: true                  # adds CORS headers
+          private: false              # true = requires x-api-key header
+          authorizer:
+            name: jwtAuthorizer       # references function below
+            identitySource: method.request.header.Authorization
+            type: TOKEN               # TOKEN | REQUEST | COGNITO_USER_POOLS
+          request:
+            parameters:
+              querystrings:
+                limit: false          # false = optional, true = required
+                page: false
+          throttling:
+            burstLimit: 200           # max concurrent requests spike
+            rateLimit: 100            # sustained requests per second
+
+  # ── 3. Schedule trigger (EventBridge cron / rate) ──────────
+  scheduledJob:
+    handler: src/handlers/scheduler.run
+    timeout: 900                      # max 900s for async invocations
+    events:
+      - schedule:
+          name: daily-cleanup-${self:provider.stage}
+          description: Runs every day at midnight UTC
+          rate: cron(0 0 * * ? *)     # cron(min hr day month weekday year)
+          # rate: rate(5 minutes)     # simpler rate expression
+          enabled: true               # false = rule exists but won't fire
+          input:                      # JSON payload passed to the handler
+            action: cleanup
+            stage: ${self:provider.stage}
+
+  # ── 4. SQS trigger ─────────────────────────────────────────
+  sqsProcessor:
+    handler: src/handlers/sqs.process
+    timeout: 300
+    reservedConcurrency: 10           # match to (queue concurrency / batchSize)
+    events:
+      - sqs:
+          arn: !GetAtt MyQueue.Arn
+          batchSize: 10               # 1–10000; records per Lambda invocation
+          maximumBatchingWindow: 30   # seconds to buffer before invoking (0–300)
+          functionResponseType: ReportBatchItemFailures  # partial batch failure support
+          filterPatterns:             # only trigger on matching messages
+            - body:
+                action:
+                  - prefix: ORDER_
+
+  # ── 5. SNS trigger ─────────────────────────────────────────
+  snsProcessor:
+    handler: src/handlers/sns.process
+    events:
+      - sns:
+          arn: !Ref MyTopic
+          topicName: my-topic-${self:provider.stage}
+          filterPolicy:               # only receive messages with these attributes
+            eventType:
+              - ORDER_PLACED
+              - ORDER_SHIPPED
+
+  # ── 6. DynamoDB Streams trigger ────────────────────────────
+  dynamoStreamProcessor:
+    handler: src/handlers/stream.process
+    events:
+      - stream:
+          type: dynamodb
+          arn: !GetAtt UsersTable.StreamArn
+          batchSize: 100              # 1–10000
+          maximumBatchingWindow: 5    # seconds
+          startingPosition: LATEST   # LATEST | TRIM_HORIZON (from oldest)
+          enabled: true
+          bisectBatchOnFunctionError: true  # split batch in half on error (isolates bad records)
+          maximumRetryAttempts: 3     # -1 = infinite retries
+          functionResponseType: ReportBatchItemFailures
+          destinations:
+            onFailure:
+              type: sqs
+              arn: !GetAtt DLQ.Arn
+
+  # ── 7. S3 trigger ──────────────────────────────────────────
+  s3Processor:
+    handler: src/handlers/s3.process
+    events:
+      - s3:
+          bucket: my-uploads-${self:provider.stage}
+          event: s3:ObjectCreated:*   # s3:ObjectCreated:* | s3:ObjectRemoved:* | s3:ObjectRestore:*
+          rules:
+            - prefix: uploads/        # only trigger for objects under uploads/
+            - suffix: .jpg            # and only .jpg files
+          existing: false             # true = attach to pre-existing bucket (needs extra permission)
+
+  # ── 8. Kinesis trigger ─────────────────────────────────────
+  kinesisProcessor:
+    handler: src/handlers/kinesis.process
+    events:
+      - stream:
+          type: kinesis
+          arn: arn:aws:kinesis:ap-south-1:123456789:stream/my-stream
+          batchSize: 100
+          startingPosition: TRIM_HORIZON
+          maximumRetryAttempts: 3
+          bisectBatchOnFunctionError: true
+
+  # ── 9. EventBridge trigger ─────────────────────────────────
+  eventBridgeHandler:
+    handler: src/handlers/events.process
+    events:
+      - eventBridge:
+          eventBus: my-custom-bus     # omit for default bus
+          pattern:
+            source:
+              - my.service
+            detail-type:
+              - UserRegistered
+            detail:
+              userId:
+                - exists: true
+
+  # ── 10. Cognito User Pool trigger ───────────────────────────
+  cognitoPreSignup:
+    handler: src/handlers/cognito.preSignup
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool            # references Cognito pool in resources
+          trigger: PreSignUp          # PreSignUp | PostConfirmation | PreAuthentication
+                                      # PostAuthentication | DefineAuthChallenge | CreateAuthChallenge
+                                      # VerifyAuthChallengeResponse | PreTokenGeneration | CustomMessage
+
+  # ── 11. ALB (Application Load Balancer) trigger ─────────────
+  albHandler:
+    handler: src/handlers/alb.handler
+    events:
+      - alb:
+          listenerArn: arn:aws:elasticloadbalancing:…:listener/…
+          priority: 1
+          conditions:
+            path: /api/*
+            method:
+              - GET
+              - POST
+
+  # ── 12. JWT Authorizer (used by REST API above) ─────────────
+  jwtAuthorizer:
+    handler: src/handlers/authorizer.verify
+    # No events — invoked by API Gateway internally
+
+  # ── 13. Async (no trigger) — invoked programmatically ───────
+  backgroundWorker:
+    handler: src/handlers/worker.run
+    timeout: 900
+    memorySize: 1024
+    # No events block = can only be invoked via SDK, Step Functions, etc.
+
+# ----------------------------------------------------------
+# RESOURCES — additional CloudFormation resources
+# ----------------------------------------------------------
+resources:
+  Resources:
+
+    # SQS Queue (used by sqsProcessor above)
+    MyQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: my-queue-${self:provider.stage}
+        VisibilityTimeout: 360        # must be >= 6x Lambda timeout
+        MessageRetentionPeriod: 86400 # 1 day
+        RedrivePolicy:
+          deadLetterTargetArn: !GetAtt DLQ.Arn
+          maxReceiveCount: 3
+
+    DLQ:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: my-dlq-${self:provider.stage}
+        MessageRetentionPeriod: 1209600  # 14 days
+
+    # SNS Topic
+    MyTopic:
+      Type: AWS::SNS::Topic
+      Properties:
+        TopicName: my-topic-${self:provider.stage}
+
+    # DynamoDB Table (streams enabled for dynamoStreamProcessor)
+    UsersTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: users-${self:provider.stage}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: userId
+            AttributeType: S
+        KeySchema:
+          - AttributeName: userId
+            KeyType: HASH
+        StreamSpecification:
+          StreamViewType: NEW_AND_OLD_IMAGES  # NEW_IMAGE | OLD_IMAGE | NEW_AND_OLD_IMAGES | KEYS_ONLY
+
+    # Secrets Manager secret
+    MySecret:
+      Type: AWS::SecretsManager::Secret
+      Properties:
+        Name: /myapp/${self:provider.stage}/db-credentials
+        Description: RDS credentials
+
+  # Expose values to be referenced by other stacks / services
+  Outputs:
+    QueueUrl:
+      Value: !Ref MyQueue
+      Export:
+        Name: ${self:service}-${self:provider.stage}-QueueUrl
+    QueueArn:
+      Value: !GetAtt MyQueue.Arn
+      Export:
+        Name: ${self:service}-${self:provider.stage}-QueueArn
+
+# ----------------------------------------------------------
+# PLUGINS (install via npm install --save-dev <plugin>)
+# ----------------------------------------------------------
+plugins:
+  - serverless-offline          # run locally: serverless offline
+  - serverless-dotenv-plugin    # load .env files into provider.environment
+  - serverless-prune-plugin     # auto-delete old Lambda versions
+  # - serverless-webpack        # bundle with webpack (tree-shaking, smaller zips)
+  # - serverless-esbuild        # faster bundler alternative to webpack
+
+custom:
+  # serverless-offline settings
+  serverless-offline:
+    httpPort: 3000
+    lambdaPort: 3002
+    noPrependStageInUrl: true
+
+  # serverless-prune settings (keep last N Lambda versions)
+  prune:
+    automatic: true
+    number: 3

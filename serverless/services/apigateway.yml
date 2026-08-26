@@ -1,0 +1,304 @@
+# ==============================================================
+# apigateway.yml — AWS API Gateway: REST + HTTP + WebSocket
+# ==============================================================
+# API Gateway sits in front of Lambda and routes HTTP requests.
+#
+# THREE TYPES:
+#   REST API  (v1) — most features: usage plans, API keys, caching,
+#                    request/response transformation, VPC link
+#   HTTP API  (v2) — lower latency (~60% cheaper), JWT authorizers,
+#                    ideal for microservices and proxies
+#   WebSocket API  — persistent two-way connections (chat, real-time)
+#
+# Deploy:  serverless deploy --config services/apigateway.yml
+# ==============================================================
+
+service: apigateway-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+
+  # ── HTTP API v2 global settings ────────────────────────────
+  httpApi:
+    name: ${self:service}-http-api-${self:provider.stage}
+    cors:
+      allowedOrigins:
+        - https://myapp.com
+        - https://dev.myapp.com
+        - "*"                     # allow all origins (use specific origins in prod)
+      allowedMethods:
+        - GET
+        - POST
+        - PUT
+        - PATCH
+        - DELETE
+        - OPTIONS
+      allowedHeaders:
+        - Content-Type
+        - Authorization
+        - X-Api-Key
+        - X-Request-Id
+      exposedResponseHeaders:
+        - X-Request-Id
+      allowCredentials: false     # true requires specific origins (not "*")
+      maxAge: 300                 # preflight cache in seconds
+
+    # JWT Authorizer — validates JWT tokens (Cognito, Auth0, etc.)
+    authorizers:
+      cognitoAuthorizer:
+        type: jwt
+        identitySource: $request.header.Authorization
+        issuerUrl: https://cognito-idp.ap-south-1.amazonaws.com/ap-south-1_XXXXXXX
+        audience:
+          - 1234567890abcdef        # Cognito App Client ID
+
+    disableDefaultEndpoint: false   # false = keep execute-api.amazonaws.com URL
+    payload: '2.0'                  # payload format version: '1.0' | '2.0'
+                                    # 2.0 = simpler event structure, recommended
+
+  # ── REST API v1 global settings ────────────────────────────
+  # Uncomment the block below when using http (v1) events
+  # apiGateway:
+  #   minimumCompressionSize: 1024    # gzip response if > 1024 bytes
+  #   description: My REST API
+  #   binaryMediaTypes:
+  #     - 'image/*'
+  #     - 'application/pdf'
+
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - execute-api:Invoke
+          Resource: "*"
+
+functions:
+
+  # ================================================================
+  #  HTTP API (v2) EXAMPLES
+  # ================================================================
+
+  # ── Basic CRUD endpoints ───────────────────────────────────
+  httpUsers:
+    handler: src/users.handler
+    events:
+      - httpApi:
+          path: /users
+          method: GET
+          # No authorizer = public endpoint
+
+      - httpApi:
+          path: /users/{userId}
+          method: GET
+          authorizer:
+            name: cognitoAuthorizer   # protect with JWT
+
+      - httpApi:
+          path: /users
+          method: POST
+          authorizer:
+            name: cognitoAuthorizer
+
+      - httpApi:
+          path: /users/{userId}
+          method: PUT
+
+      - httpApi:
+          path: /users/{userId}
+          method: DELETE
+
+  # ── Wildcard / catch-all proxy ─────────────────────────────
+  # Sends every unmatched request to one handler (good for Express apps)
+  httpProxy:
+    handler: src/proxy.handler
+    events:
+      - httpApi:
+          path: /api/{proxy+}       # {proxy+} = greedy path parameter
+          method: ANY               # ANY = matches all HTTP methods
+
+  # ── Request validation ─────────────────────────────────────
+  httpWithValidation:
+    handler: src/validated.handler
+    events:
+      - httpApi:
+          path: /orders
+          method: POST
+
+  # ================================================================
+  #  REST API (v1) EXAMPLES — use "http" not "httpApi"
+  # ================================================================
+
+  # ── Standard endpoint with full features ──────────────────
+  restUsers:
+    handler: src/rest/users.handler
+    events:
+      - http:
+          path: /users
+          method: GET
+          cors:                       # fine-grained CORS per endpoint
+            origins:
+              - https://myapp.com
+            headers:
+              - Content-Type
+              - Authorization
+            allowCredentials: false
+          private: false              # true = x-api-key header required
+
+      - http:
+          path: /users/{userId}
+          method: GET
+          authorizer:
+            name: restAuthorizer     # Lambda authorizer
+            identitySource: method.request.header.Authorization
+            type: TOKEN              # TOKEN | REQUEST | COGNITO_USER_POOLS
+            resultTtlInSeconds: 300  # cache authorizer result (0 = disable)
+
+      - http:
+          path: /users
+          method: POST
+          cors: true
+          # Request body validation via JSON Schema
+          request:
+            schemas:
+              application/json:
+                schema: ${file(schemas/create-user.json)}
+                name: CreateUserModel
+                description: Schema for creating a user
+
+  # ── Query string / path parameter mapping ─────────────────
+  restSearch:
+    handler: src/rest/search.handler
+    events:
+      - http:
+          path: /search
+          method: GET
+          request:
+            parameters:
+              querystrings:
+                q: true             # required
+                limit: false        # optional
+                page: false
+              headers:
+                x-tenant-id: true   # required header
+              paths:                # path parameters (usually implicit)
+                {}
+
+  # ── Throttling per endpoint ────────────────────────────────
+  restThrottled:
+    handler: src/rest/throttled.handler
+    events:
+      - http:
+          path: /heavy
+          method: POST
+          throttling:
+            burstLimit: 50          # max burst concurrency
+            rateLimit: 20           # sustained requests/second
+
+  # ── Mock integration (no Lambda needed) ───────────────────
+  restMock:
+    handler: src/noop.handler       # required but ignored for MOCK
+    events:
+      - http:
+          path: /health
+          method: GET
+          integration: mock         # returns static response without invoking Lambda
+          response:
+            template:
+              application/json: '{"status": "ok"}'
+            statusCodes:
+              200:
+                pattern: ''
+
+  # ── Binary response (PDF, image) ──────────────────────────
+  restBinary:
+    handler: src/rest/binary.handler
+    events:
+      - http:
+          path: /report
+          method: GET
+          contentHandling: CONVERT_TO_BINARY  # for binary content types
+
+  # ── Lambda Authorizer ──────────────────────────────────────
+  restAuthorizer:
+    handler: src/auth/authorizer.verify
+    # No events — API Gateway invokes this directly
+
+  # ================================================================
+  #  WEBSOCKET API EXAMPLES
+  # ================================================================
+
+  # Every WebSocket API needs at least $connect / $disconnect / $default
+  wsConnect:
+    handler: src/ws/connect.handler
+    events:
+      - websocket:
+          route: $connect             # fires when client connects
+          authorizer:
+            name: wsAuthorizer        # optional: gate connections
+
+  wsDisconnect:
+    handler: src/ws/disconnect.handler
+    events:
+      - websocket:
+          route: $disconnect          # fires when client disconnects
+
+  wsDefault:
+    handler: src/ws/default.handler
+    events:
+      - websocket:
+          route: $default             # catches any unmatched route key
+
+  # Custom message route (client sends { "action": "sendMessage", ... })
+  wsSendMessage:
+    handler: src/ws/message.handler
+    events:
+      - websocket:
+          route: sendMessage
+          routeResponseSelectionExpression: $default  # enables 2-way messaging
+
+  wsAuthorizer:
+    handler: src/auth/ws-authorizer.verify
+    # No events
+
+resources:
+  Resources:
+
+    # ── Usage Plan + API Key (REST API v1 only) ──────────────
+    # Allows metering and throttling by customer
+    MyApiKey:
+      Type: AWS::ApiGateway::ApiKey
+      Properties:
+        Name: my-api-key-${self:provider.stage}
+        Enabled: true
+
+    MyUsagePlan:
+      Type: AWS::ApiGateway::UsagePlan
+      Properties:
+        UsagePlanName: basic-plan-${self:provider.stage}
+        Description: 1000 req/day, 100 req/sec burst
+        Throttle:
+          BurstLimit: 100
+          RateLimit: 50
+        Quota:
+          Limit: 10000
+          Period: DAY              # DAY | WEEK | MONTH
+
+    # ── Custom domain name (both REST and HTTP API) ───────────
+    # Requires ACM certificate in us-east-1 (for CloudFront) or same region
+    # MyDomain:
+    #   Type: AWS::ApiGatewayV2::DomainName
+    #   Properties:
+    #     DomainName: api.myapp.com
+    #     DomainNameConfigurations:
+    #       - CertificateArn: arn:aws:acm:ap-south-1:123:certificate/abc
+    #         EndpointType: REGIONAL
+
+  Outputs:
+    HttpApiUrl:
+      Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+      Export:
+        Name: ${self:service}-${self:provider.stage}-HttpApiUrl

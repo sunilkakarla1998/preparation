@@ -1,0 +1,444 @@
+# ==============================================================
+# cognito.yml — AWS Cognito: User Pool + Identity Pool
+# ==============================================================
+# Cognito handles user authentication and authorization.
+#
+# TWO COMPONENTS:
+#   User Pool    — directory of users; handles sign-up, sign-in,
+#                  MFA, password policies, social login (OAuth)
+#   Identity Pool— exchanges Cognito/Google/Facebook tokens for
+#                  temporary AWS credentials (access S3, DynamoDB directly)
+#
+# USE CASES:
+#   App login/signup            — managed auth with no backend code
+#   Social login                — Google, Facebook, Apple, SAML
+#   MFA                         — SMS or TOTP (Google Authenticator)
+#   API Gateway authorizer      — validate JWT tokens at the gateway
+#   Pre/post authentication hooks — custom Lambda triggers
+#
+# Deploy:  serverless deploy --config services/cognito.yml
+# ==============================================================
+
+service: cognito-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - cognito-idp:AdminCreateUser
+            - cognito-idp:AdminDeleteUser
+            - cognito-idp:AdminUpdateUserAttributes
+            - cognito-idp:AdminGetUser
+            - cognito-idp:AdminSetUserPassword
+            - cognito-idp:ListUsers
+          Resource:
+            - !GetAtt UserPool.Arn
+
+functions:
+
+  # ── Cognito Lambda Triggers ───────────────────────────────
+  # These fire at specific points in the auth lifecycle
+
+  # PreSignUp — validate/transform data before user is saved
+  preSignUp:
+    handler: src/cognito/preSignUp.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool              # logical name matched to UserPool below
+          trigger: PreSignUp
+          existing: false              # false = pool created by this stack
+
+  # PostConfirmation — fires after email/phone verified
+  postConfirmation:
+    handler: src/cognito/postConfirmation.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool
+          trigger: PostConfirmation
+
+  # PreAuthentication — validate login attempts (block IPs, etc.)
+  preAuthentication:
+    handler: src/cognito/preAuthentication.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool
+          trigger: PreAuthentication
+
+  # PostAuthentication — audit logging after successful login
+  postAuthentication:
+    handler: src/cognito/postAuthentication.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool
+          trigger: PostAuthentication
+
+  # PreTokenGeneration — add/remove claims before JWT is issued
+  preTokenGeneration:
+    handler: src/cognito/preTokenGeneration.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool
+          trigger: PreTokenGeneration
+          # Use to inject custom claims: { "claimsToAddOrOverride": { "role": "admin" } }
+
+  # CustomMessage — customise verification/MFA SMS/email text
+  customMessage:
+    handler: src/cognito/customMessage.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool
+          trigger: CustomMessage
+          # trigger types: VerifyUserAttribute | ForgotPassword | ResendCode
+          #                SignUp | UpdateUserAttribute | Authentication
+
+  # Define/Create/Verify Auth Challenge — custom auth flows (passwordless)
+  defineAuthChallenge:
+    handler: src/cognito/defineAuthChallenge.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool
+          trigger: DefineAuthChallenge
+
+  createAuthChallenge:
+    handler: src/cognito/createAuthChallenge.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool
+          trigger: CreateAuthChallenge
+
+  verifyAuthChallenge:
+    handler: src/cognito/verifyAuthChallenge.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool
+          trigger: VerifyAuthChallengeResponse
+
+  # MigrateUser — migrate users from legacy auth on first login
+  migrateUser:
+    handler: src/cognito/migrateUser.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool
+          trigger: UserMigration
+
+resources:
+  Resources:
+
+    # ================================================================
+    #  USER POOL — the user directory
+    # ================================================================
+    UserPool:
+      Type: AWS::Cognito::UserPool
+      DeletionPolicy: Retain          # protect from accidental deletion
+      Properties:
+        UserPoolName: ${self:service}-${self:provider.stage}
+
+        # ── Sign-in options ───────────────────────────────────────
+        UsernameAttributes:
+          - email                     # users sign in with email (not username)
+          # - phone_number
+        AliasAttributes:
+          # Alternate attributes users can sign in with
+          - email
+          - preferred_username
+
+        # ── Username configuration ────────────────────────────────
+        UsernameConfiguration:
+          CaseSensitive: false        # email is case-insensitive
+
+        # ── Auto-verified attributes ──────────────────────────────
+        AutoVerifiedAttributes:
+          - email                     # auto-send verification code on sign-up
+          # - phone_number
+
+        # ── Password policy ───────────────────────────────────────
+        Policies:
+          PasswordPolicy:
+            MinimumLength: 8
+            RequireUppercase: true
+            RequireLowercase: true
+            RequireNumbers: true
+            RequireSymbols: false
+            TemporaryPasswordValidityDays: 7   # admin-created temp passwords expire in N days
+
+        # ── MFA ───────────────────────────────────────────────────
+        MfaConfiguration: OPTIONAL       # OFF | OPTIONAL | ON
+        EnabledMfas:
+          - SOFTWARE_TOKEN_MFA            # TOTP (Google Authenticator, Authy)
+          # - SMS_MFA                     # SMS-based MFA (requires SNS)
+
+        # ── User account recovery ─────────────────────────────────
+        AccountRecoverySetting:
+          RecoveryMechanisms:
+            - Name: verified_email         # recover via email
+              Priority: 1
+            # - Name: verified_phone_number
+            #   Priority: 2
+
+        # ── Standard attributes (built-in) ───────────────────────
+        Schema:
+          - Name: email
+            AttributeDataType: String
+            Required: true
+            Mutable: true
+          - Name: name
+            AttributeDataType: String
+            Required: false
+            Mutable: true
+          # Custom attributes (prefix: custom:)
+          - Name: tenantId              # custom:tenantId
+            AttributeDataType: String
+            Required: false
+            Mutable: true
+          - Name: role
+            AttributeDataType: String
+            Required: false
+            Mutable: true
+
+        # ── Email configuration ───────────────────────────────────
+        EmailConfiguration:
+          EmailSendingAccount: COGNITO_DEFAULT  # COGNITO_DEFAULT | DEVELOPER (SES)
+          # For DEVELOPER (SES):
+          # From: noreply@myapp.com
+          # SourceArn: arn:aws:ses:us-east-1:123:identity/myapp.com
+
+        # ── Email verification ────────────────────────────────────
+        VerificationMessageTemplate:
+          DefaultEmailOption: CONFIRM_WITH_LINK  # CONFIRM_WITH_CODE | CONFIRM_WITH_LINK
+          EmailSubject: "Verify your email"
+          EmailMessage: "Your verification code is {####}"
+          EmailMessageByLink: "Click to verify: {##Verify Email##}"
+
+        # ── Advanced security ─────────────────────────────────────
+        UserPoolAddOns:
+          AdvancedSecurityMode: ENFORCED  # OFF | AUDIT | ENFORCED
+          # AUDIT    — log suspicious activity only
+          # ENFORCED — block suspicious logins (adaptive authentication)
+
+        # ── Admin invitation email ────────────────────────────────
+        AdminCreateUserConfig:
+          AllowAdminCreateUserOnly: false    # true = disable self-registration
+          InviteMessageTemplate:
+            EmailSubject: "Your temporary password"
+            EmailMessage: "Username: {username}, Temp password: {####}"
+          UnusedAccountValidityDays: 7
+
+        # ── Device tracking ───────────────────────────────────────
+        DeviceConfiguration:
+          ChallengeRequiredOnNewDevice: true   # MFA prompt on new device
+          DeviceOnlyRememberedOnUserPrompt: true
+
+        # ── Lambda triggers (must match function names above) ─────
+        LambdaConfig:
+          PreSignUp: !GetAtt PreSignUpLambdaFunction.Arn
+          PostConfirmation: !GetAtt PostConfirmationLambdaFunction.Arn
+          PreAuthentication: !GetAtt PreAuthenticationLambdaFunction.Arn
+          PostAuthentication: !GetAtt PostAuthenticationLambdaFunction.Arn
+          PreTokenGeneration: !GetAtt PreTokenGenerationLambdaFunction.Arn
+          CustomMessage: !GetAtt CustomMessageLambdaFunction.Arn
+          DefineAuthChallenge: !GetAtt DefineAuthChallengeLambdaFunction.Arn
+          CreateAuthChallenge: !GetAtt CreateAuthChallengeLambdaFunction.Arn
+          VerifyAuthChallengeResponse: !GetAtt VerifyAuthChallengeLambdaFunction.Arn
+          UserMigration: !GetAtt MigrateUserLambdaFunction.Arn
+
+        Tags:
+          Environment: ${self:provider.stage}
+
+    # ================================================================
+    #  USER POOL CLIENT — credentials for your app to call Cognito
+    # ================================================================
+    UserPoolClient:
+      Type: AWS::Cognito::UserPoolClient
+      Properties:
+        ClientName: ${self:service}-client-${self:provider.stage}
+        UserPoolId: !Ref UserPool
+        GenerateSecret: false          # false for browser/mobile apps; true for server-side
+
+        # ── Token validity ────────────────────────────────────────
+        AccessTokenValidity: 1         # hours
+        IdTokenValidity: 1             # hours
+        RefreshTokenValidity: 30       # days
+        TokenValidityUnits:
+          AccessToken: hours
+          IdToken: hours
+          RefreshToken: days
+
+        # ── Auth flows ────────────────────────────────────────────
+        ExplicitAuthFlows:
+          - ALLOW_USER_SRP_AUTH          # secure remote password (recommended)
+          - ALLOW_REFRESH_TOKEN_AUTH     # allow token refresh
+          - ALLOW_USER_PASSWORD_AUTH     # username + password (for testing)
+          - ALLOW_CUSTOM_AUTH            # custom challenge flows
+          # - ALLOW_ADMIN_USER_PASSWORD_AUTH  # server-side admin auth
+
+        # ── OAuth 2.0 / OIDC ─────────────────────────────────────
+        AllowedOAuthFlows:
+          - code                        # authorization code flow (recommended)
+          # - implicit                  # deprecated; avoid
+          # - client_credentials        # machine-to-machine
+        AllowedOAuthScopes:
+          - openid
+          - email
+          - profile
+          - aws.cognito.signin.user.admin
+        AllowedOAuthFlowsUserPoolClient: true
+
+        CallbackURLs:
+          - https://myapp.com/callback
+          - http://localhost:3000/callback   # dev only
+        LogoutURLs:
+          - https://myapp.com/logout
+          - http://localhost:3000/logout
+
+        # ── Identity providers ────────────────────────────────────
+        SupportedIdentityProviders:
+          - COGNITO                     # internal user pool
+          # - Google
+          # - Facebook
+          # - SignInWithApple
+          # - LoginWithAmazon
+
+        # ── Attribute mapping ─────────────────────────────────────
+        # WriteAttributes:
+        #   - email
+        #   - name
+        # ReadAttributes:
+        #   - email
+        #   - name
+        #   - custom:role
+
+        PreventUserExistenceErrors: ENABLED  # don't reveal if user exists on failed login
+
+    # ================================================================
+    #  USER POOL DOMAIN — hosted UI domain
+    # ================================================================
+    UserPoolDomain:
+      Type: AWS::Cognito::UserPoolDomain
+      Properties:
+        Domain: ${self:service}-${self:provider.stage}-${AWS::AccountId}
+        UserPoolId: !Ref UserPool
+        # For custom domain (requires ACM cert in us-east-1):
+        # Domain: auth.myapp.com
+        # CustomDomainConfig:
+        #   CertificateArn: arn:aws:acm:us-east-1:123:certificate/abc
+
+    # ================================================================
+    #  USER POOL GROUPS
+    # ================================================================
+    AdminGroup:
+      Type: AWS::Cognito::UserPoolGroup
+      Properties:
+        GroupName: Admins
+        UserPoolId: !Ref UserPool
+        Description: Admin users with full access
+        Precedence: 1                 # lower = higher priority (for token role resolution)
+        # RoleArn: !GetAtt AdminRole.Arn  # optional: IAM role assumed by group members
+
+    UserGroup:
+      Type: AWS::Cognito::UserPoolGroup
+      Properties:
+        GroupName: Users
+        UserPoolId: !Ref UserPool
+        Description: Standard users
+        Precedence: 10
+
+    # ================================================================
+    #  IDENTITY POOL — AWS credential vending
+    # ================================================================
+    IdentityPool:
+      Type: AWS::Cognito::IdentityPool
+      Properties:
+        IdentityPoolName: ${self:service}-identity-${self:provider.stage}
+        AllowUnauthenticatedIdentities: false  # true = allow guest access
+        CognitoIdentityProviders:
+          - ClientId: !Ref UserPoolClient
+            ProviderName: !GetAtt UserPool.ProviderName
+            ServerSideTokenCheck: true    # validate token server-side
+
+    # ── IAM roles for Identity Pool ──────────────────────────────
+    IdentityPoolRoleAttachment:
+      Type: AWS::Cognito::IdentityPoolRoleAttachment
+      Properties:
+        IdentityPoolId: !Ref IdentityPool
+        Roles:
+          authenticated: !GetAtt AuthenticatedRole.Arn
+          unauthenticated: !GetAtt UnauthenticatedRole.Arn
+
+    AuthenticatedRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Federated: cognito-identity.amazonaws.com
+              Action: sts:AssumeRoleWithWebIdentity
+              Condition:
+                StringEquals:
+                  cognito-identity.amazonaws.com:aud: !Ref IdentityPool
+                ForAnyValue:StringLike:
+                  cognito-identity.amazonaws.com:amr: authenticated
+        Policies:
+          - PolicyName: AuthenticatedPolicy
+            PolicyDocument:
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:PutObject
+                  Resource:
+                    # Users can only access their own folder: /private/<identity-id>/*
+                    - !Sub "arn:aws:s3:::my-uploads-${self:provider.stage}/private/${!cognito-identity.amazonaws.com:sub}/*"
+
+    UnauthenticatedRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Federated: cognito-identity.amazonaws.com
+              Action: sts:AssumeRoleWithWebIdentity
+              Condition:
+                StringEquals:
+                  cognito-identity.amazonaws.com:aud: !Ref IdentityPool
+                ForAnyValue:StringLike:
+                  cognito-identity.amazonaws.com:amr: unauthenticated
+        Policies:
+          - PolicyName: UnauthenticatedPolicy
+            PolicyDocument:
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                  Resource:
+                    - "arn:aws:s3:::my-public-assets/*"
+
+  Outputs:
+    UserPoolId:
+      Value: !Ref UserPool
+      Export:
+        Name: ${self:service}-${self:provider.stage}-UserPoolId
+    UserPoolArn:
+      Value: !GetAtt UserPool.Arn
+      Export:
+        Name: ${self:service}-${self:provider.stage}-UserPoolArn
+    UserPoolClientId:
+      Value: !Ref UserPoolClient
+      Export:
+        Name: ${self:service}-${self:provider.stage}-UserPoolClientId
+    IdentityPoolId:
+      Value: !Ref IdentityPool
+      Export:
+        Name: ${self:service}-${self:provider.stage}-IdentityPoolId
+    CognitoIssuerUrl:
+      Value: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"

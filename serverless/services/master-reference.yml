@@ -1,0 +1,692 @@
+# ==============================================================
+# master-reference.yml — Complete AWS Services Reference
+# ==============================================================
+# One file showing how ALL services wire together in a real
+# production serverless application.
+#
+# ARCHITECTURE OVERVIEW:
+#
+#   Browser → CloudFront → API Gateway (HTTP API)
+#                              │
+#              ┌───────────────┼──────────────────┐
+#              ▼               ▼                  ▼
+#           Lambda          Lambda             Lambda
+#         (REST API)      (Auth/JWT)         (WebSocket)
+#              │
+#     ┌────────┼──────────┬───────────┐
+#     ▼        ▼          ▼           ▼
+#  DynamoDB  ElastiCache  S3         RDS (via Proxy)
+#               │
+#               └── (Cache-Aside pattern)
+#
+#   Events flow:
+#   Lambda → EventBridge → SQS → Lambda (worker)
+#   Lambda → SNS → Lambda + SQS + Email
+#   S3 upload → Lambda (process file)
+#   DynamoDB Stream → Lambda (real-time sync)
+#   Schedule → Lambda (cron jobs)
+#   Step Functions orchestrates multi-step workflows
+#
+# Deploy order (dependencies):
+#   1. secrets  (KMS + Secrets Manager)
+#   2. iam      (roles, policies)
+#   3. vpc      (networking — part of rds/elasticache)
+#   4. dynamodb (tables)
+#   5. s3       (buckets)
+#   6. sqs      (queues)
+#   7. sns      (topics)
+#   8. cognito  (auth)
+#   9. rds      (database)
+#   10. elasticache (cache)
+#   11. lambda/apigateway (application)
+#   12. eventbridge (event routing)
+#   13. stepfunctions (workflows)
+#   14. cloudfront (CDN)
+#
+# Deploy:  serverless deploy --config services/master-reference.yml
+# ==============================================================
+
+service: myapp
+
+# ----------------------------------------------------------
+# PROVIDER
+# ----------------------------------------------------------
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+  architecture: arm64                  # Graviton2 — cheaper + faster
+  memorySize: 512
+  timeout: 29
+  logRetentionInDays: 14
+
+  environment:
+    STAGE: ${self:provider.stage}
+    APP_NAME: ${self:service}
+    # DynamoDB
+    USERS_TABLE: !Ref UsersTable
+    ORDERS_TABLE: !Ref OrdersTable
+    # S3
+    UPLOADS_BUCKET: !Ref UploadsBucket
+    # SQS
+    ORDERS_QUEUE_URL: !Ref OrdersQueue
+    # SNS
+    EVENTS_TOPIC_ARN: !Ref EventsTopic
+    # Redis
+    REDIS_HOST: !GetAtt RedisCluster.PrimaryEndPoint.Address
+    REDIS_PORT: !GetAtt RedisCluster.PrimaryEndPoint.Port
+    # RDS
+    DB_PROXY_ENDPOINT: !GetAtt DBProxy.Endpoint
+    # Secrets
+    DB_SECRET_ARN: !Ref DBSecret
+    JWT_SECRET_ARN: !Ref JWTSecret
+
+  httpApi:
+    name: ${self:service}-api-${self:provider.stage}
+    cors:
+      allowedOrigins:
+        - https://myapp.com
+        - http://localhost:3000
+      allowedMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+      allowedHeaders: [Content-Type, Authorization]
+    authorizers:
+      cognitoJWT:
+        type: jwt
+        identitySource: $request.header.Authorization
+        issuerUrl: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+        audience:
+          - !Ref UserPoolClient
+
+  vpc:
+    securityGroupIds:
+      - !Ref LambdaSG
+    subnetIds:
+      - !Ref PrivateSubnet1
+      - !Ref PrivateSubnet2
+
+  iam:
+    role:
+      statements:
+        # ── DynamoDB ─────────────────────────────────────────────
+        - Effect: Allow
+          Action:
+            - dynamodb:Query
+            - dynamodb:Scan
+            - dynamodb:GetItem
+            - dynamodb:PutItem
+            - dynamodb:UpdateItem
+            - dynamodb:DeleteItem
+            - dynamodb:BatchGetItem
+            - dynamodb:BatchWriteItem
+            - dynamodb:TransactWriteItems
+          Resource:
+            - !GetAtt UsersTable.Arn
+            - !Sub "${UsersTable.Arn}/index/*"
+            - !GetAtt OrdersTable.Arn
+            - !Sub "${OrdersTable.Arn}/index/*"
+
+        # ── S3 ───────────────────────────────────────────────────
+        - Effect: Allow
+          Action:
+            - s3:GetObject
+            - s3:PutObject
+            - s3:DeleteObject
+          Resource: !Sub "${UploadsBucket.Arn}/*"
+
+        # ── SQS ──────────────────────────────────────────────────
+        - Effect: Allow
+          Action:
+            - sqs:SendMessage
+            - sqs:ReceiveMessage
+            - sqs:DeleteMessage
+            - sqs:GetQueueAttributes
+          Resource:
+            - !GetAtt OrdersQueue.Arn
+            - !GetAtt DLQ.Arn
+
+        # ── SNS ──────────────────────────────────────────────────
+        - Effect: Allow
+          Action: sns:Publish
+          Resource: !Ref EventsTopic
+
+        # ── EventBridge ──────────────────────────────────────────
+        - Effect: Allow
+          Action: events:PutEvents
+          Resource: !GetAtt AppEventBus.Arn
+
+        # ── Secrets Manager ──────────────────────────────────────
+        - Effect: Allow
+          Action: secretsmanager:GetSecretValue
+          Resource:
+            - !Ref DBSecret
+            - !Ref JWTSecret
+
+        # ── SSM ──────────────────────────────────────────────────
+        - Effect: Allow
+          Action:
+            - ssm:GetParameter
+            - ssm:GetParameters
+          Resource:
+            - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/myapp/${self:provider.stage}/*"
+
+        # ── RDS IAM Auth ─────────────────────────────────────────
+        - Effect: Allow
+          Action: rds-db:connect
+          Resource:
+            - !Sub "arn:aws:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${DBProxy}/appuser"
+
+        # ── Step Functions ───────────────────────────────────────
+        - Effect: Allow
+          Action:
+            - states:StartExecution
+            - states:DescribeExecution
+          Resource: !Ref OrderWorkflow
+
+        # ── X-Ray ────────────────────────────────────────────────
+        - Effect: Allow
+          Action:
+            - xray:PutTraceSegments
+            - xray:PutTelemetryRecords
+          Resource: "*"
+
+  tracing:
+    lambda: true
+    apiGateway: true
+
+  tags:
+    Project: ${self:service}
+    Environment: ${self:provider.stage}
+
+# ----------------------------------------------------------
+# LAYERS
+# ----------------------------------------------------------
+layers:
+  shared:
+    path: layers/shared
+    name: ${self:service}-shared-${self:provider.stage}
+    compatibleRuntimes: [nodejs20.x]
+
+# ----------------------------------------------------------
+# FUNCTIONS
+# ----------------------------------------------------------
+functions:
+
+  # ── REST API handlers ──────────────────────────────────────
+  users:
+    handler: src/handlers/users.handler
+    layers:
+      - !Ref SharedLambdaLayer
+    events:
+      - httpApi: { path: /users,          method: GET,    authorizer: { name: cognitoJWT } }
+      - httpApi: { path: /users/{id},     method: GET,    authorizer: { name: cognitoJWT } }
+      - httpApi: { path: /users,          method: POST,   authorizer: { name: cognitoJWT } }
+      - httpApi: { path: /users/{id},     method: PUT,    authorizer: { name: cognitoJWT } }
+      - httpApi: { path: /users/{id},     method: DELETE, authorizer: { name: cognitoJWT } }
+
+  orders:
+    handler: src/handlers/orders.handler
+    events:
+      - httpApi: { path: /orders,         method: GET,  authorizer: { name: cognitoJWT } }
+      - httpApi: { path: /orders,         method: POST, authorizer: { name: cognitoJWT } }
+      - httpApi: { path: /orders/{id},    method: GET,  authorizer: { name: cognitoJWT } }
+
+  # ── S3 pre-signed URL ──────────────────────────────────────
+  presign:
+    handler: src/handlers/presign.handler
+    events:
+      - httpApi: { path: /upload-url, method: GET, authorizer: { name: cognitoJWT } }
+
+  # ── S3 trigger: process uploaded files ─────────────────────
+  processUpload:
+    handler: src/handlers/processUpload.handler
+    events:
+      - s3:
+          bucket: !Ref UploadsBucket
+          event: s3:ObjectCreated:*
+          rules:
+            - prefix: uploads/
+
+  # ── SQS consumer: process order events ─────────────────────
+  processOrder:
+    handler: src/workers/order.process
+    reservedConcurrency: 10
+    timeout: 300
+    events:
+      - sqs:
+          arn: !GetAtt OrdersQueue.Arn
+          batchSize: 10
+          maximumBatchingWindow: 30
+          functionResponseType: ReportBatchItemFailures
+
+  # ── DynamoDB stream: sync/audit changes ────────────────────
+  streamAudit:
+    handler: src/workers/audit.process
+    events:
+      - stream:
+          type: dynamodb
+          arn: !GetAtt OrdersTable.StreamArn
+          batchSize: 100
+          startingPosition: LATEST
+          bisectBatchOnFunctionError: true
+          functionResponseType: ReportBatchItemFailures
+
+  # ── Scheduled: daily report ────────────────────────────────
+  dailyReport:
+    handler: src/workers/report.daily
+    timeout: 900
+    events:
+      - schedule:
+          rate: cron(0 1 * * ? *)    # 1 AM UTC daily
+          enabled: true
+
+  # ── EventBridge consumer ───────────────────────────────────
+  processEvent:
+    handler: src/workers/event.process
+    events:
+      - eventBridge:
+          eventBus: !Ref AppEventBus
+          pattern:
+            source:
+              - prefix: "myapp."
+            detail-type:
+              - UserRegistered
+              - OrderPlaced
+              - PaymentCompleted
+
+  # ── Start Step Functions workflow ──────────────────────────
+  startOrderWorkflow:
+    handler: src/workflows/start.handler
+    environment:
+      WORKFLOW_ARN: !Ref OrderWorkflow
+    events:
+      - httpApi:
+          path: /workflow/orders
+          method: POST
+          authorizer:
+            name: cognitoJWT
+
+  # ── Cognito triggers ───────────────────────────────────────
+  preSignUp:
+    handler: src/cognito/preSignUp.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool
+          trigger: PreSignUp
+
+  postConfirmation:
+    handler: src/cognito/postConfirmation.handler
+    events:
+      - cognitoUserPool:
+          pool: MyUserPool
+          trigger: PostConfirmation
+
+# ----------------------------------------------------------
+# STEP FUNCTIONS
+# ----------------------------------------------------------
+stepFunctions:
+  stateMachines:
+    orderWorkflow:
+      id: OrderWorkflow
+      name: ${self:service}-orders-${self:provider.stage}
+      type: STANDARD
+      loggingConfig:
+        level: ERROR
+        includeExecutionData: false
+        destinations:
+          - cloudWatchLogsLogGroup:
+              logGroupArn: !GetAtt WorkflowLogGroup.Arn
+      definition:
+        Comment: Order processing workflow
+        StartAt: ValidateOrder
+        States:
+          ValidateOrder:
+            Type: Task
+            Resource: !GetAtt UsersLambdaFunction.Arn
+            TimeoutSeconds: 30
+            Retry:
+              - ErrorEquals: [Lambda.TooManyRequestsException]
+                MaxAttempts: 3
+                IntervalSeconds: 2
+                BackoffRate: 2
+            Next: FulfillOrder
+          FulfillOrder:
+            Type: Task
+            Resource: !GetAtt OrdersLambdaFunction.Arn
+            TimeoutSeconds: 60
+            Next: OrderComplete
+          OrderComplete:
+            Type: Succeed
+
+# ----------------------------------------------------------
+# RESOURCES
+# ----------------------------------------------------------
+resources:
+  Resources:
+
+    # ── VPC ────────────────────────────────────────────────────
+    VPC:
+      Type: AWS::EC2::VPC
+      Properties:
+        CidrBlock: 10.0.0.0/16
+        EnableDnsHostnames: true
+        EnableDnsSupport: true
+
+    PrivateSubnet1:
+      Type: AWS::EC2::Subnet
+      Properties:
+        VpcId: !Ref VPC
+        CidrBlock: 10.0.1.0/24
+        AvailabilityZone: !Select [0, !GetAZs ""]
+
+    PrivateSubnet2:
+      Type: AWS::EC2::Subnet
+      Properties:
+        VpcId: !Ref VPC
+        CidrBlock: 10.0.2.0/24
+        AvailabilityZone: !Select [1, !GetAZs ""]
+
+    LambdaSG:
+      Type: AWS::EC2::SecurityGroup
+      Properties:
+        GroupDescription: Lambda security group
+        VpcId: !Ref VPC
+
+    # ── DynamoDB ───────────────────────────────────────────────
+    UsersTable:
+      Type: AWS::DynamoDB::Table
+      DeletionPolicy: Retain
+      Properties:
+        TableName: ${self:service}-users-${self:provider.stage}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - { AttributeName: userId, AttributeType: S }
+          - { AttributeName: email,  AttributeType: S }
+        KeySchema:
+          - { AttributeName: userId, KeyType: HASH }
+        GlobalSecondaryIndexes:
+          - IndexName: EmailIndex
+            KeySchema:
+              - { AttributeName: email, KeyType: HASH }
+            Projection: { ProjectionType: ALL }
+        StreamSpecification:
+          StreamViewType: NEW_AND_OLD_IMAGES
+        PointInTimeRecoverySpecification:
+          PointInTimeRecoveryEnabled: true
+
+    OrdersTable:
+      Type: AWS::DynamoDB::Table
+      DeletionPolicy: Retain
+      Properties:
+        TableName: ${self:service}-orders-${self:provider.stage}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - { AttributeName: orderId,    AttributeType: S }
+          - { AttributeName: customerId, AttributeType: S }
+          - { AttributeName: createdAt,  AttributeType: S }
+        KeySchema:
+          - { AttributeName: orderId, KeyType: HASH }
+        GlobalSecondaryIndexes:
+          - IndexName: CustomerOrdersIndex
+            KeySchema:
+              - { AttributeName: customerId, KeyType: HASH }
+              - { AttributeName: createdAt,  KeyType: RANGE }
+            Projection: { ProjectionType: ALL }
+        StreamSpecification:
+          StreamViewType: NEW_AND_OLD_IMAGES
+        TimeToLiveSpecification:
+          AttributeName: ttl
+          Enabled: true
+
+    # ── S3 ─────────────────────────────────────────────────────
+    UploadsBucket:
+      Type: AWS::S3::Bucket
+      DeletionPolicy: Retain
+      Properties:
+        BucketName: ${self:service}-uploads-${self:provider.stage}-${AWS::AccountId}
+        VersioningConfiguration: { Status: Enabled }
+        BucketEncryption:
+          ServerSideEncryptionConfiguration:
+            - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          IgnorePublicAcls: true
+          BlockPublicPolicy: true
+          RestrictPublicBuckets: true
+        LifecycleConfiguration:
+          Rules:
+            - Id: archive
+              Status: Enabled
+              Transitions:
+                - { StorageClass: STANDARD_IA, TransitionInDays: 30 }
+                - { StorageClass: GLACIER,     TransitionInDays: 90  }
+
+    # ── SQS ────────────────────────────────────────────────────
+    OrdersQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:service}-orders-${self:provider.stage}
+        VisibilityTimeout: 300
+        MessageRetentionPeriod: 86400
+        RedrivePolicy:
+          deadLetterTargetArn: !GetAtt DLQ.Arn
+          maxReceiveCount: 3
+        SqsManagedSseEnabled: true
+
+    DLQ:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:service}-dlq-${self:provider.stage}
+        MessageRetentionPeriod: 1209600
+
+    # ── SNS ────────────────────────────────────────────────────
+    EventsTopic:
+      Type: AWS::SNS::Topic
+      Properties:
+        TopicName: ${self:service}-events-${self:provider.stage}
+        KmsMasterKeyId: alias/aws/sns
+
+    # ── EventBridge ────────────────────────────────────────────
+    AppEventBus:
+      Type: AWS::Events::EventBus
+      Properties:
+        Name: ${self:service}-bus-${self:provider.stage}
+
+    # ── Cognito ────────────────────────────────────────────────
+    UserPool:
+      Type: AWS::Cognito::UserPool
+      DeletionPolicy: Retain
+      Properties:
+        UserPoolName: ${self:service}-${self:provider.stage}
+        UsernameAttributes: [email]
+        AutoVerifiedAttributes: [email]
+        Policies:
+          PasswordPolicy:
+            MinimumLength: 8
+            RequireUppercase: true
+            RequireLowercase: true
+            RequireNumbers: true
+        MfaConfiguration: OPTIONAL
+        EnabledMfas: [SOFTWARE_TOKEN_MFA]
+
+    UserPoolClient:
+      Type: AWS::Cognito::UserPoolClient
+      Properties:
+        ClientName: ${self:service}-client-${self:provider.stage}
+        UserPoolId: !Ref UserPool
+        GenerateSecret: false
+        ExplicitAuthFlows:
+          - ALLOW_USER_SRP_AUTH
+          - ALLOW_REFRESH_TOKEN_AUTH
+
+    # ── Secrets Manager ────────────────────────────────────────
+    DBSecret:
+      Type: AWS::SecretsManager::Secret
+      Properties:
+        Name: /${self:service}/${self:provider.stage}/db-credentials
+        GenerateSecretString:
+          SecretStringTemplate: '{"username": "appuser"}'
+          GenerateStringKey: password
+          PasswordLength: 32
+
+    JWTSecret:
+      Type: AWS::SecretsManager::Secret
+      Properties:
+        Name: /${self:service}/${self:provider.stage}/jwt-key
+        GenerateSecretString:
+          PasswordLength: 64
+
+    # ── RDS ─────────────────────────────────────────────────────
+    DBSubnetGroup:
+      Type: AWS::RDS::DBSubnetGroup
+      Properties:
+        DBSubnetGroupDescription: App DB subnet group
+        SubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+
+    RDSSG:
+      Type: AWS::EC2::SecurityGroup
+      Properties:
+        GroupDescription: RDS SG
+        VpcId: !Ref VPC
+        SecurityGroupIngress:
+          - { IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref LambdaSG }
+
+    DBCluster:
+      Type: AWS::RDS::DBCluster
+      DeletionPolicy: Snapshot
+      Properties:
+        Engine: aurora-postgresql
+        EngineVersion: "15.4"
+        EngineMode: provisioned
+        ServerlessV2ScalingConfiguration: { MinCapacity: 0.5, MaxCapacity: 8 }
+        MasterUsername: !Sub "{{resolve:secretsmanager:${DBSecret}:SecretString:username}}"
+        MasterUserPassword: !Sub "{{resolve:secretsmanager:${DBSecret}:SecretString:password}}"
+        DBSubnetGroupName: !Ref DBSubnetGroup
+        VpcSecurityGroupIds: [!Ref RDSSG]
+        DatabaseName: appdb
+        EnableIAMDatabaseAuthentication: true
+        StorageEncrypted: true
+        BackupRetentionPeriod: 7
+        DeletionProtection: false
+
+    DBInstance:
+      Type: AWS::RDS::DBInstance
+      Properties:
+        DBClusterIdentifier: !Ref DBCluster
+        DBInstanceClass: db.serverless
+        Engine: aurora-postgresql
+
+    DBProxyRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal: { Service: rds.amazonaws.com }
+              Action: sts:AssumeRole
+        Policies:
+          - PolicyName: RDSProxySecretsAccess
+            PolicyDocument:
+              Statement:
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref DBSecret
+
+    DBProxy:
+      Type: AWS::RDS::DBProxy
+      Properties:
+        DBProxyName: ${self:service}-proxy-${self:provider.stage}
+        EngineFamily: POSTGRESQL
+        RoleArn: !GetAtt DBProxyRole.Arn
+        Auth:
+          - { AuthScheme: SECRETS, SecretArn: !Ref DBSecret, IAMAuth: REQUIRED }
+        VpcSubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+        VpcSecurityGroupIds: [!Ref RDSSG]
+        RequireTLS: true
+
+    DBProxyTargetGroup:
+      Type: AWS::RDS::DBProxyTargetGroup
+      Properties:
+        DBProxyName: !Ref DBProxy
+        TargetGroupName: default
+        DBClusterIdentifiers: [!Ref DBCluster]
+
+    # ── ElastiCache Redis ──────────────────────────────────────
+    CacheSubnetGroup:
+      Type: AWS::ElastiCache::SubnetGroup
+      Properties:
+        CacheSubnetGroupName: ${self:service}-cache-subnets-${self:provider.stage}
+        Description: Cache subnet group
+        SubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+
+    RedisSG:
+      Type: AWS::EC2::SecurityGroup
+      Properties:
+        GroupDescription: Redis SG
+        VpcId: !Ref VPC
+        SecurityGroupIngress:
+          - { IpProtocol: tcp, FromPort: 6379, ToPort: 6379, SourceSecurityGroupId: !Ref LambdaSG }
+
+    RedisCluster:
+      Type: AWS::ElastiCache::ReplicationGroup
+      Properties:
+        ReplicationGroupId: ${self:service}-redis-${self:provider.stage}
+        ReplicationGroupDescription: Redis HA cluster
+        Engine: redis
+        EngineVersion: "7.1"
+        CacheNodeType: cache.t3.micro
+        NumCacheClusters: 2
+        AutomaticFailoverEnabled: true
+        MultiAZEnabled: true
+        CacheSubnetGroupName: !Ref CacheSubnetGroup
+        SecurityGroupIds: [!Ref RedisSG]
+        AtRestEncryptionEnabled: true
+        TransitEncryptionEnabled: true
+        SnapshotRetentionLimit: 3
+
+    # ── Step Functions log group ───────────────────────────────
+    WorkflowLogGroup:
+      Type: AWS::Logs::LogGroup
+      Properties:
+        LogGroupName: /aws/states/${self:service}-${self:provider.stage}
+        RetentionInDays: 14
+
+  # ── Outputs ─────────────────────────────────────────────────
+  Outputs:
+    ApiUrl:
+      Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+    UsersTableName:
+      Value: !Ref UsersTable
+    OrdersTableName:
+      Value: !Ref OrdersTable
+    UploadsBucketName:
+      Value: !Ref UploadsBucket
+    OrdersQueueUrl:
+      Value: !Ref OrdersQueue
+    EventsTopicArn:
+      Value: !Ref EventsTopic
+    UserPoolId:
+      Value: !Ref UserPool
+    UserPoolClientId:
+      Value: !Ref UserPoolClient
+    RedisPrimaryEndpoint:
+      Value: !GetAtt RedisCluster.PrimaryEndPoint.Address
+    DBProxyEndpoint:
+      Value: !GetAtt DBProxy.Endpoint
+
+# ----------------------------------------------------------
+# PLUGINS
+# ----------------------------------------------------------
+plugins:
+  - serverless-offline
+  - serverless-step-functions
+  - serverless-prune-plugin
+
+custom:
+  serverless-offline:
+    httpPort: 3000
+    noPrependStageInUrl: true
+  prune:
+    automatic: true
+    number: 3

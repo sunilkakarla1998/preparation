@@ -1,0 +1,63 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CloudFormation template to create an S3 Bucket
+
+Resources:
+  MyS3Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: my-demo-cf-bucket-8768556756453534
+  EmployeeTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: EmployeeTable
+
+      BillingMode: PAY_PER_REQUEST
+      # OR PROVISIONED
+
+      AttributeDefinitions:
+        - AttributeName: EmployeeId
+          AttributeType: S
+
+        - AttributeName: Department
+          AttributeType: S
+
+      KeySchema:
+        - AttributeName: EmployeeId
+          KeyType: HASH
+
+      GlobalSecondaryIndexes:
+        - IndexName: DepartmentIndex
+
+          KeySchema:
+            - AttributeName: Department
+              KeyType: HASH
+
+          Projection:
+            ProjectionType: ALL
+
+      SSESpecification:
+        SSEEnabled: true
+
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+
+      DeletionProtectionEnabled: true
+
+      Tags:
+        - Key: Environment
+          Value: Dev
+
+        - Key: Project
+          Value: EmployeePortal
+Outputs:
+  BucketName:
+    Description: Name of the created S3 bucket
+    Value: !Ref MyS3Bucket
+  TableName:
+    Value: !Ref EmployeeTable
+  TableArn:
+    Value: !GetAtt EmployeeTable.Arn
+    

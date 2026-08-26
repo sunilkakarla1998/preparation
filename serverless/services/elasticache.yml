@@ -1,0 +1,278 @@
+# ==============================================================
+# elasticache.yml — AWS ElastiCache: Redis Cluster
+# ==============================================================
+# ElastiCache = in-memory caching layer (Redis or Memcached).
+#
+# USE CASES:
+#   Session storage        — sub-millisecond read/write vs DynamoDB
+#   API response cache     — avoid repeated DB queries
+#   Rate limiting          — atomic counters and sliding windows
+#   Pub/Sub                — Redis SUBSCRIBE/PUBLISH for real-time events
+#   Leaderboards           — Redis sorted sets (ZADD/ZRANGE)
+#   Queues                 — Redis LPUSH/RPOP (use SQS for production)
+#   Distributed locks      — SET NX EX (see cacheAside module)
+#
+# CLUSTER MODES:
+#   Single node         — dev/test; no HA
+#   Replication group   — 1 primary + up to 5 replicas; HA with failover
+#   Cluster mode enabled— shards data across multiple nodes; horizontal scale
+#
+# Deploy:  serverless deploy --config services/elasticache.yml
+# ==============================================================
+
+service: elasticache-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+
+  # Lambda must be in the same VPC as ElastiCache
+  vpc:
+    securityGroupIds:
+      - !Ref LambdaSG
+    subnetIds:
+      - !Ref PrivateSubnet1
+      - !Ref PrivateSubnet2
+
+  environment:
+    REDIS_HOST: !GetAtt RedisReplicationGroup.PrimaryEndPoint.Address
+    REDIS_PORT: !GetAtt RedisReplicationGroup.PrimaryEndPoint.Port
+
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - elasticache:DescribeCacheClusters
+            - elasticache:DescribeReplicationGroups
+          Resource: "*"
+
+functions:
+  cacheHandler:
+    handler: src/handlers/cache.handler
+
+resources:
+  Resources:
+
+    # ================================================================
+    #  VPC NETWORKING
+    # ================================================================
+    VPC:
+      Type: AWS::EC2::VPC
+      Properties:
+        CidrBlock: 10.0.0.0/16
+        EnableDnsHostnames: true
+        EnableDnsSupport: true
+
+    PrivateSubnet1:
+      Type: AWS::EC2::Subnet
+      Properties:
+        VpcId: !Ref VPC
+        CidrBlock: 10.0.10.0/24
+        AvailabilityZone: !Select [0, !GetAZs ""]
+
+    PrivateSubnet2:
+      Type: AWS::EC2::Subnet
+      Properties:
+        VpcId: !Ref VPC
+        CidrBlock: 10.0.11.0/24
+        AvailabilityZone: !Select [1, !GetAZs ""]
+
+    # Lambda security group
+    LambdaSG:
+      Type: AWS::EC2::SecurityGroup
+      Properties:
+        GroupDescription: Lambda SG — outbound to Redis
+        VpcId: !Ref VPC
+        SecurityGroupEgress:
+          - IpProtocol: tcp
+            FromPort: 6379
+            ToPort: 6379
+            DestinationSecurityGroupId: !Ref RedisSG
+
+    # Redis security group — allow inbound from Lambda only
+    RedisSG:
+      Type: AWS::EC2::SecurityGroup
+      Properties:
+        GroupDescription: Redis SG — inbound from Lambda
+        VpcId: !Ref VPC
+        SecurityGroupIngress:
+          - IpProtocol: tcp
+            FromPort: 6379
+            ToPort: 6379
+            SourceSecurityGroupId: !Ref LambdaSG
+
+    # ================================================================
+    #  CACHE SUBNET GROUP — which subnets ElastiCache can use
+    # ================================================================
+    CacheSubnetGroup:
+      Type: AWS::ElastiCache::SubnetGroup
+      Properties:
+        CacheSubnetGroupName: ${self:service}-redis-subnets-${self:provider.stage}
+        Description: Redis subnet group
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+
+    # ================================================================
+    #  PARAMETER GROUP — fine-tune Redis settings
+    # ================================================================
+    RedisParameterGroup:
+      Type: AWS::ElastiCache::ParameterGroup
+      Properties:
+        CacheParameterGroupFamily: redis7         # redis7 | redis6.x | redis5.0
+        Description: Redis 7 parameter group
+        Properties:
+          # Memory eviction policy when maxmemory is reached:
+          # allkeys-lru      — evict any key LRU (good for pure cache)
+          # volatile-lru     — evict only keys with TTL, LRU
+          # allkeys-lfu      — evict any key LFU (Least Frequently Used)
+          # volatile-lfu     — evict only keys with TTL, LFU
+          # allkeys-random   — random eviction
+          # volatile-random  — random TTL eviction
+          # volatile-ttl     — evict key with shortest TTL
+          # noeviction       — return error when full (use for queues/sessions)
+          maxmemory-policy: allkeys-lru
+
+          # Lazy freeing — delete expired/evicted keys in background thread
+          lazyfree-lazy-eviction: "yes"
+          lazyfree-lazy-expire: "yes"
+          lazyfree-lazy-server-del: "yes"
+
+          # Slow log — log commands taking more than N microseconds
+          slowlog-log-slower-than: "10000"   # 10ms
+          slowlog-max-len: "128"
+
+          # Keyspace notifications (pub/sub on key events)
+          # "" = disabled; "KEA" = all events
+          notify-keyspace-events: "KEA"
+          # K = Keyspace events, E = Keyevent events
+          # A = all commands (alias: g$lszxedt)
+          # x = expired events only
+
+    # ================================================================
+    #  REPLICATION GROUP — primary + replicas (production HA setup)
+    # ================================================================
+    RedisReplicationGroup:
+      Type: AWS::ElastiCache::ReplicationGroup
+      Properties:
+        ReplicationGroupId: ${self:service}-redis-${self:provider.stage}
+        ReplicationGroupDescription: Redis replication group with HA
+
+        # ── Engine ────────────────────────────────────────────────
+        Engine: redis
+        EngineVersion: "7.1"           # 7.1 | 7.0 | 6.2 | 6.0 | 5.0.6
+
+        # ── Node type ─────────────────────────────────────────────
+        # cache.t3.micro  — dev/test (0.5 GB)
+        # cache.t3.small  — small workloads (1.37 GB)
+        # cache.r7g.large — production (13.07 GB, Graviton3)
+        # cache.r6g.xlarge— large production (26.32 GB)
+        CacheNodeType: cache.t3.micro
+
+        # ── Cluster mode DISABLED (single shard, multiple replicas) ─
+        # Use for most workloads where you don't need horizontal sharding.
+        # Read scaling: add more ReplicasPerNodeGroup.
+        NumCacheClusters: 2             # 1 primary + N replicas
+        # Primary + 1 replica = 2; Primary + 2 replicas = 3 (max 6)
+
+        # ── Multi-AZ automatic failover ───────────────────────────
+        AutomaticFailoverEnabled: true  # true requires NumCacheClusters >= 2
+        MultiAZEnabled: true            # deploy replicas in different AZs
+
+        # ── Network ───────────────────────────────────────────────
+        CacheSubnetGroupName: !Ref CacheSubnetGroup
+        SecurityGroupIds:
+          - !Ref RedisSG
+        Port: 6379
+
+        # ── Parameter group ───────────────────────────────────────
+        CacheParameterGroupName: !Ref RedisParameterGroup
+
+        # ── Encryption ────────────────────────────────────────────
+        AtRestEncryptionEnabled: true    # encrypt data at rest (KMS)
+        TransitEncryptionEnabled: true   # TLS in transit (requires AUTH token or no-auth)
+        # KmsKeyId: alias/aws/elasticache
+
+        # ── AUTH token (password for Redis connections) ────────────
+        # Required when TransitEncryptionEnabled = true (unless using RBAC below)
+        AuthToken: !Sub "{{resolve:secretsmanager:/myapp/${self:provider.stage}/redis-auth-token}}"
+
+        # ── Backups (snapshots) ───────────────────────────────────
+        SnapshotRetentionLimit: 7       # days; 0 = disable backups
+        SnapshotWindow: "03:00-04:00"   # UTC time window for daily snapshot
+        FinalSnapshotIdentifier: !Sub "${self:service}-${self:provider.stage}-final-snapshot"
+
+        # ── Maintenance ───────────────────────────────────────────
+        PreferredMaintenanceWindow: "sun:05:00-sun:06:00"
+        AutoMinorVersionUpgrade: true   # auto-apply minor engine patches
+
+        # ── Notification ──────────────────────────────────────────
+        # NotificationTopicArn: !Ref AlertsTopic  # SNS topic for cluster events
+        # Events: node failover, snapshot complete, parameter change, etc.
+
+        Tags:
+          - Key: Environment
+            Value: ${self:provider.stage}
+
+    # ================================================================
+    #  CLUSTER MODE ENABLED (uncomment to replace ReplicationGroup above)
+    # ================================================================
+    # RedisCluster:
+    #   Type: AWS::ElastiCache::ReplicationGroup
+    #   Properties:
+    #     ReplicationGroupId: ${self:service}-cluster-${self:provider.stage}
+    #     ReplicationGroupDescription: Redis cluster mode enabled
+    #     Engine: redis
+    #     EngineVersion: "7.1"
+    #     CacheNodeType: cache.r7g.large
+    #     NumNodeGroups: 3              # number of shards (3–500)
+    #     ReplicasPerNodeGroup: 1       # replicas per shard
+    #     AutomaticFailoverEnabled: true
+    #     MultiAZEnabled: true
+    #     CacheSubnetGroupName: !Ref CacheSubnetGroup
+    #     SecurityGroupIds:
+    #       - !Ref RedisSG
+    #     AtRestEncryptionEnabled: true
+    #     TransitEncryptionEnabled: true
+    #     SnapshotRetentionLimit: 7
+    #     Tags:
+    #       - Key: Environment
+    #         Value: ${self:provider.stage}
+
+    # ================================================================
+    #  SINGLE NODE (dev/test only — no HA, no failover)
+    # ================================================================
+    # RedisSingleNode:
+    #   Type: AWS::ElastiCache::CacheCluster
+    #   Properties:
+    #     ClusterName: ${self:service}-single-${self:provider.stage}
+    #     Engine: redis
+    #     EngineVersion: "7.1"
+    #     CacheNodeType: cache.t3.micro
+    #     NumCacheNodes: 1              # must be 1 for Redis (>1 only for Memcached)
+    #     CacheSubnetGroupName: !Ref CacheSubnetGroup
+    #     VpcSecurityGroupIds:
+    #       - !Ref RedisSG
+    #     Port: 6379
+    #     CacheParameterGroupName: !Ref RedisParameterGroup
+    #     SnapshotRetentionLimit: 1
+    #     Tags:
+    #       - Key: Environment
+    #         Value: ${self:provider.stage}
+
+  Outputs:
+    RedisPrimaryEndpoint:
+      Value: !GetAtt RedisReplicationGroup.PrimaryEndPoint.Address
+      Export:
+        Name: ${self:service}-${self:provider.stage}-RedisPrimaryEndpoint
+    RedisPort:
+      Value: !GetAtt RedisReplicationGroup.PrimaryEndPoint.Port
+      Export:
+        Name: ${self:service}-${self:provider.stage}-RedisPort
+    RedisReaderEndpoint:
+      Value: !GetAtt RedisReplicationGroup.ReaderEndPoint.Address
+      Export:
+        Name: ${self:service}-${self:provider.stage}-RedisReaderEndpoint

@@ -1,0 +1,295 @@
+# ==============================================================
+# iam.yml — AWS IAM: Roles, Policies, Best Practices
+# ==============================================================
+# IAM = Identity and Access Management.
+# Controls WHO can do WHAT on WHICH AWS resources.
+#
+# KEY CONCEPTS:
+#   Principal   — who makes the request (user, role, service, account)
+#   Action      — what they can do (s3:GetObject, dynamodb:PutItem, etc.)
+#   Resource    — which AWS resource (specific ARN or *)
+#   Condition   — extra constraints (MFA, IP, time, tags)
+#   Effect      — Allow or Deny (Deny always wins)
+#
+# PRINCIPAL OF LEAST PRIVILEGE:
+#   Grant only the minimum permissions required.
+#   Start restrictive and add as needed.
+#   Avoid * on both Action and Resource simultaneously.
+#
+# Deploy:  serverless deploy --config services/iam.yml
+# ==============================================================
+
+service: iam-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+
+functions:
+  iamDemo:
+    handler: src/handlers/iam.handler
+
+resources:
+  Resources:
+
+    # ================================================================
+    #  CUSTOM MANAGED POLICY — reusable across multiple roles
+    # ================================================================
+
+    # Policy: read-only DynamoDB access to specific tables
+    DynamoReadOnlyPolicy:
+      Type: AWS::IAM::ManagedPolicy
+      Properties:
+        ManagedPolicyName: ${self:service}-dynamo-readonly-${self:provider.stage}
+        Description: Read-only access to app DynamoDB tables
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Sid: DynamoReadOnly
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+                - dynamodb:Query
+                - dynamodb:Scan
+                - dynamodb:DescribeTable
+              Resource:
+                - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/users-${self:provider.stage}"
+                - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/users-${self:provider.stage}/index/*"
+                - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/orders-${self:provider.stage}"
+
+    # Policy: S3 scoped to one bucket
+    S3BucketPolicy:
+      Type: AWS::IAM::ManagedPolicy
+      Properties:
+        ManagedPolicyName: ${self:service}-s3-bucket-${self:provider.stage}
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Sid: S3ListBucket
+              Effect: Allow
+              Action: s3:ListBucket
+              Resource: !Sub "arn:aws:s3:::my-uploads-${self:provider.stage}"
+              Condition:
+                StringLike:
+                  s3:prefix: "uploads/*"     # only list objects under uploads/
+            - Sid: S3ReadWrite
+              Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+              Resource: !Sub "arn:aws:s3:::my-uploads-${self:provider.stage}/uploads/*"
+
+    # ================================================================
+    #  LAMBDA EXECUTION ROLE (custom — more explicit than Serverless default)
+    # ================================================================
+    LambdaExecutionRole:
+      Type: AWS::IAM::Role
+      Properties:
+        RoleName: ${self:service}-lambda-role-${self:provider.stage}
+        Description: Execution role for Lambda functions
+
+        # Trust policy — who can assume this role
+        AssumeRolePolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: lambda.amazonaws.com      # allow Lambda service
+              Action: sts:AssumeRole
+
+        # Attach AWS managed policies
+        ManagedPolicyArns:
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole      # CloudWatch Logs
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole  # VPC (ENIs)
+          - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess                      # X-Ray
+          - !Ref DynamoReadOnlyPolicy     # custom managed policy
+          - !Ref S3BucketPolicy
+
+        # Inline policies (can't be detached/reused)
+        Policies:
+          - PolicyName: InlineSecretsAccess
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:/myapp/${self:provider.stage}/*"
+
+        Tags:
+          - Key: Environment
+            Value: ${self:provider.stage}
+
+    # ================================================================
+    #  CROSS-ACCOUNT ROLE — allow another AWS account to assume
+    # ================================================================
+    CrossAccountRole:
+      Type: AWS::IAM::Role
+      Properties:
+        RoleName: ${self:service}-cross-account-${self:provider.stage}
+        Description: Role assumed by the CI/CD account for deployments
+        AssumeRolePolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                AWS:
+                  - arn:aws:iam::111122223333:root   # deployer account
+                  - arn:aws:iam::111122223333:role/github-actions-role
+              Action: sts:AssumeRole
+              Condition:
+                # Require MFA (for human role assumption)
+                # Bool:
+                #   aws:MultiFactorAuthPresent: true
+                # Require external ID (for 3rd-party integrations — confused deputy protection)
+                StringEquals:
+                  sts:ExternalId: my-unique-external-id-12345
+        Policies:
+          - PolicyName: DeploymentPolicy
+            PolicyDocument:
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - cloudformation:*
+                    - lambda:*
+                    - s3:GetObject
+                    - s3:PutObject
+                    - iam:PassRole                  # allow CF to pass roles
+                  Resource: "*"
+                  Condition:
+                    StringEquals:
+                      aws:RequestedRegion: ap-south-1   # restrict to one region
+
+    # ================================================================
+    #  SERVICE-LINKED ROLE — ECS / RDS auto-scaling, etc.
+    # ================================================================
+    # ServiceLinkedRoles are created automatically by AWS when you use
+    # certain services. You can also create them explicitly:
+    # ECSServiceLinkedRole:
+    #   Type: AWS::IAM::ServiceLinkedRole
+    #   Properties:
+    #     AWSServiceName: ecs.amazonaws.com
+    #     Description: Role for ECS service
+
+    # ================================================================
+    #  PERMISSION BOUNDARY — cap maximum permissions a role can have
+    # ================================================================
+    # A permission boundary limits the maximum effective permissions
+    # even if the role's policies allow more.
+    # Useful when granting developers ability to create roles
+    # without letting them escalate their own privileges.
+    PermissionBoundary:
+      Type: AWS::IAM::ManagedPolicy
+      Properties:
+        ManagedPolicyName: ${self:service}-boundary-${self:provider.stage}
+        Description: Permission boundary — caps what roles in this service can do
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            # Allow only these services (anything else is implicitly denied)
+            - Effect: Allow
+              Action:
+                - lambda:*
+                - dynamodb:*
+                - s3:GetObject
+                - s3:PutObject
+                - logs:*
+                - xray:*
+                - secretsmanager:GetSecretValue
+                - ssm:GetParameter*
+              Resource: "*"
+            # Deny all IAM mutations (prevent privilege escalation)
+            - Effect: Deny
+              Action:
+                - iam:CreateUser
+                - iam:DeleteUser
+                - iam:AttachUserPolicy
+                - iam:PutUserPolicy
+                - iam:CreateAccessKey
+                - iam:UpdateAssumeRolePolicy
+              Resource: "*"
+
+    # ================================================================
+    #  CONDITION KEY EXAMPLES — fine-grained access control
+    # ================================================================
+    # These examples show how to use Condition keys in policies.
+    # Attach to any role's inline/managed policy.
+
+    AdvancedConditionPolicy:
+      Type: AWS::IAM::ManagedPolicy
+      Properties:
+        ManagedPolicyName: ${self:service}-conditions-demo-${self:provider.stage}
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+
+            # Restrict S3 PutObject to specific content types
+            - Sid: S3ContentTypeRestriction
+              Effect: Allow
+              Action: s3:PutObject
+              Resource: "arn:aws:s3:::my-uploads/*"
+              Condition:
+                StringLike:
+                  s3:RequestObjectTag/Environment: ${self:provider.stage}
+
+            # Restrict DynamoDB to specific table tags
+            - Sid: DynamoTagBasedAccess
+              Effect: Allow
+              Action: dynamodb:*
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  aws:ResourceTag/Environment: ${self:provider.stage}
+                  aws:ResourceTag/Project: ${self:service}
+
+            # Allow STS AssumeRole only from specific VPC endpoint
+            - Sid: VPCEndpointRestriction
+              Effect: Allow
+              Action: sts:AssumeRole
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  aws:SourceVpce: vpce-1234567890abcdef0
+
+            # Deny requests outside business hours (UTC)
+            - Sid: TimeBasedAccess
+              Effect: Deny
+              Action: "*"
+              Resource: "*"
+              Condition:
+                NotIpAddress:
+                  aws:SourceIp:
+                    - 10.0.0.0/8          # office CIDR
+                    - 172.16.0.0/12
+                StringNotEquals:
+                  aws:PrincipalTag/Emergency: "true"  # allow emergency access override
+
+            # Require resource tags on creation
+            - Sid: RequireTagsOnCreate
+              Effect: Deny
+              Action:
+                - ec2:RunInstances
+                - s3:CreateBucket
+              Resource: "*"
+              Condition:
+                "Null":
+                  aws:RequestTag/Project: "true"      # deny if Project tag is missing
+
+  Outputs:
+    LambdaExecutionRoleArn:
+      Value: !GetAtt LambdaExecutionRole.Arn
+      Export:
+        Name: ${self:service}-${self:provider.stage}-LambdaRoleArn
+    CrossAccountRoleArn:
+      Value: !GetAtt CrossAccountRole.Arn
+      Export:
+        Name: ${self:service}-${self:provider.stage}-CrossAccountRoleArn
+    PermissionBoundaryArn:
+      Value: !Ref PermissionBoundary
+      Export:
+        Name: ${self:service}-${self:provider.stage}-PermissionBoundaryArn

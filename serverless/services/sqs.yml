@@ -1,0 +1,264 @@
+# ==============================================================
+# sqs.yml — AWS SQS: Standard Queues, FIFO, DLQ, Lambda trigger
+# ==============================================================
+# SQS (Simple Queue Service) — fully managed message queue.
+#
+# USE CASES:
+#   Decouple microservices        — producer/consumer independence
+#   Buffer traffic spikes         — smooth out load on downstream systems
+#   Fan-out with SNS              — SNS → multiple SQS queues → Lambda
+#   Retry failed tasks            — DLQ captures messages that fail N times
+#   Order processing pipeline     — reliable async task execution
+#   Long-running job offload      — move work out of synchronous API calls
+#
+# STANDARD vs FIFO:
+#   Standard — at-least-once delivery, best-effort ordering, unlimited TPS
+#   FIFO     — exactly-once processing, strict ordering, 300 TPS (3000 with batching)
+#              name must end in .fifo
+#
+# Deploy:  serverless deploy --config services/sqs.yml
+# ==============================================================
+
+service: sqs-reference
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - sqs:SendMessage
+            - sqs:ReceiveMessage
+            - sqs:DeleteMessage
+            - sqs:GetQueueAttributes
+            - sqs:GetQueueUrl
+            - sqs:ChangeMessageVisibility
+            - sqs:PurgeQueue
+          Resource:
+            - !GetAtt StandardQueue.Arn
+            - !GetAtt FifoQueue.Arn
+            - !GetAtt DLQ.Arn
+
+functions:
+
+  # ── Consumer Lambda: Standard Queue ───────────────────────
+  processStandardQueue:
+    handler: src/handlers/sqs-standard.process
+    timeout: 300                        # timeout must be < visibilityTimeout
+    reservedConcurrency: 10             # limits parallel Lambda invocations
+    events:
+      - sqs:
+          arn: !GetAtt StandardQueue.Arn
+
+          # batchSize: how many messages per Lambda invocation
+          # Standard: 1–10000 | FIFO: 1–10
+          batchSize: 10
+
+          # maximumBatchingWindow: buffer messages before invoking (0–300 seconds)
+          # Increases efficiency — Lambda waits up to N seconds to fill a batch
+          maximumBatchingWindow: 30
+
+          # ReportBatchItemFailures: partially succeed a batch
+          # Lambda returns { batchItemFailures: [{ itemIdentifier: messageId }] }
+          # Only failed messages go back to queue, successful ones are deleted
+          functionResponseType: ReportBatchItemFailures
+
+          # filterPatterns: only trigger Lambda for matching messages
+          filterPatterns:
+            - body:
+                eventType:
+                  - ORDER_PLACED
+                  - ORDER_UPDATED
+
+          # enabled: false  # temporarily pause processing without deleting trigger
+          enabled: true
+
+  # ── Consumer Lambda: FIFO Queue ───────────────────────────
+  processFifoQueue:
+    handler: src/handlers/sqs-fifo.process
+    timeout: 120
+    events:
+      - sqs:
+          arn: !GetAtt FifoQueue.Arn
+          batchSize: 10               # max 10 for FIFO
+          functionResponseType: ReportBatchItemFailures
+
+  # ── DLQ Processor: inspect failed messages ────────────────
+  processDLQ:
+    handler: src/handlers/dlq.process
+    events:
+      - sqs:
+          arn: !GetAtt DLQ.Arn
+          batchSize: 1                # process one at a time for careful handling
+
+  # ── Producer Lambda: sends messages to queue ──────────────
+  enqueueOrder:
+    handler: src/handlers/producer.send
+
+resources:
+  Resources:
+
+    # ================================================================
+    #  QUEUE 1 — Standard Queue (default)
+    # ================================================================
+    StandardQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: standard-queue-${self:provider.stage}
+
+        # ── Message retention ─────────────────────────────────────
+        # How long SQS keeps a message before discarding it (60s – 14 days)
+        MessageRetentionPeriod: 86400  # 1 day in seconds
+
+        # ── Visibility timeout ────────────────────────────────────
+        # How long a message is hidden from other consumers after being received.
+        # Must be > Lambda timeout. If Lambda crashes, message reappears after this.
+        # Rule of thumb: set to 6x Lambda timeout
+        VisibilityTimeout: 300         # 5 minutes (for a 30s Lambda, use 180)
+
+        # ── Delay seconds ─────────────────────────────────────────
+        # All new messages are hidden for this many seconds (0–900)
+        DelaySeconds: 0
+
+        # ── Max message size ──────────────────────────────────────
+        MaximumMessageSize: 262144     # 256 KB (max: 256 KB; min: 1 KB)
+
+        # ── Long polling (recommended) ────────────────────────────
+        # ReceiveMessage call waits up to N seconds for a message.
+        # Reduces empty responses and API costs. Lambda trigger uses this automatically.
+        ReceiveMessageWaitTimeSeconds: 20  # 0 = short polling, 1–20 = long polling
+
+        # ── Dead Letter Queue config ──────────────────────────────
+        # After maxReceiveCount failed attempts, message moves to DLQ
+        RedrivePolicy:
+          deadLetterTargetArn: !GetAtt DLQ.Arn
+          maxReceiveCount: 3           # attempts before routing to DLQ
+
+        # ── Server-side encryption ────────────────────────────────
+        SqsManagedSseEnabled: true     # AWS-managed SSE-SQS (free, default recommended)
+        # KmsMasterKeyId: alias/aws/sqs  # customer-managed KMS key (extra cost)
+        # KmsDataKeyReusePeriodSeconds: 300
+
+        Tags:
+          - Key: Environment
+            Value: ${self:provider.stage}
+
+    # ================================================================
+    #  QUEUE 2 — FIFO Queue (ordered, exactly-once)
+    # ================================================================
+    FifoQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        # FIFO queue names MUST end with .fifo
+        QueueName: my-queue-${self:provider.stage}.fifo
+        FifoQueue: true              # enables FIFO mode
+
+        # ── Content-based deduplication ───────────────────────────
+        # If enabled, SQS uses SHA-256 hash of the body as deduplication ID.
+        # Disable if you want to supply your own deduplication IDs per message.
+        ContentBasedDeduplication: true
+
+        # ── Deduplication scope ───────────────────────────────────
+        # Queue       — dedup per whole queue (default)
+        # MessageGroup — dedup per message group only
+        DeduplicationScope: Queue
+
+        # ── FIFO throughput limit ─────────────────────────────────
+        # PerQueue       — 300 TPS default (3000 with batching)
+        # PerMessageGroupId — 300 TPS per group (allows parallelism across groups)
+        FifoThroughputLimit: PerQueue
+
+        VisibilityTimeout: 120
+        MessageRetentionPeriod: 86400
+        RedrivePolicy:
+          deadLetterTargetArn: !GetAtt FifoDLQ.Arn
+          maxReceiveCount: 3
+        SqsManagedSseEnabled: true
+
+    # ================================================================
+    #  DEAD LETTER QUEUE (Standard)
+    # ================================================================
+    DLQ:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: dlq-${self:provider.stage}
+        # Keep failed messages for 14 days for analysis
+        MessageRetentionPeriod: 1209600  # 14 days
+        SqsManagedSseEnabled: true
+
+    # ================================================================
+    #  DEAD LETTER QUEUE (FIFO DLQ must also be FIFO)
+    # ================================================================
+    FifoDLQ:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: fifo-dlq-${self:provider.stage}.fifo
+        FifoQueue: true
+        ContentBasedDeduplication: true
+        MessageRetentionPeriod: 1209600
+
+    # ================================================================
+    #  QUEUE POLICY — allows SNS to send to SQS
+    # ================================================================
+    StandardQueuePolicy:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - !Ref StandardQueue
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Sid: AllowSNSPublish
+              Effect: Allow
+              Principal:
+                Service: sns.amazonaws.com
+              Action: sqs:SendMessage
+              Resource: !GetAtt StandardQueue.Arn
+              # Condition:
+              #   ArnLike:
+              #     aws:SourceArn: !Ref MySnsTopic  # only from this SNS topic
+
+    # ================================================================
+    #  CloudWatch Alarm — alert when DLQ has messages
+    # ================================================================
+    DLQAlarm:
+      Type: AWS::CloudWatch::Alarm
+      Properties:
+        AlarmName: dlq-has-messages-${self:provider.stage}
+        AlarmDescription: Messages are accumulating in the DLQ
+        MetricName: ApproximateNumberOfMessagesVisible
+        Namespace: AWS/SQS
+        Dimensions:
+          - Name: QueueName
+            Value: !GetAtt DLQ.QueueName
+        Statistic: Sum
+        Period: 300                   # 5-minute evaluation window
+        EvaluationPeriods: 1
+        Threshold: 1                  # alarm if >= 1 message in DLQ
+        ComparisonOperator: GreaterThanOrEqualToThreshold
+        TreatMissingData: notBreaching
+        # AlarmActions:
+        #   - !Ref AlertTopic         # SNS topic to notify
+
+  Outputs:
+    StandardQueueUrl:
+      Value: !Ref StandardQueue
+      Export:
+        Name: ${self:service}-${self:provider.stage}-StandardQueueUrl
+    StandardQueueArn:
+      Value: !GetAtt StandardQueue.Arn
+      Export:
+        Name: ${self:service}-${self:provider.stage}-StandardQueueArn
+    FifoQueueUrl:
+      Value: !Ref FifoQueue
+      Export:
+        Name: ${self:service}-${self:provider.stage}-FifoQueueUrl
+    DLQUrl:
+      Value: !Ref DLQ
+      Export:
+        Name: ${self:service}-${self:provider.stage}-DLQUrl
