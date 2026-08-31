@@ -1,0 +1,516 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CloudFormation template — AWS SQS: complete production reference.
+  Covers Standard queue, FIFO queue, Dead Letter Queue, queue policy,
+  Lambda event source mapping, CloudWatch alarms, and access patterns.
+
+# ==============================================================
+# DEPLOY
+#   aws cloudformation deploy \
+#     --template-file cloudformation/cloudformation-sqs.yml \
+#     --stack-name myapp-sqs-dev \
+#     --parameter-overrides Stage=dev AppName=myapp \
+#     --capabilities CAPABILITY_NAMED_IAM \
+#     --region ap-south-1
+#
+# DELETE
+#   aws cloudformation delete-stack --stack-name myapp-sqs-dev
+# ==============================================================
+
+Parameters:
+
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+
+  AppName:
+    Type: String
+    Default: myapp
+
+  # ── Consumer Lambda ──────────────────────────────────────────
+  ConsumerLambdaArn:
+    Type: String
+    Default: ""
+    Description: >
+      ARN of the Lambda function (or alias) that processes queue messages.
+      Leave empty to create the queue resources without wiring a Lambda trigger.
+
+  # ── Queue settings ───────────────────────────────────────────
+  VisibilityTimeoutSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 0
+    MaxValue: 43200
+    Description: >
+      How long (seconds) a message is hidden from other consumers while
+      being processed. Set to at least 6× your Lambda timeout.
+      If Lambda finishes and deletes the message before this expires — fine.
+      If Lambda crashes — message reappears automatically after this timeout.
+
+  MessageRetentionSeconds:
+    Type: Number
+    Default: 86400
+    Description: How long SQS stores unprocessed messages. Range 60s–1209600s (14 days).
+
+  MaxReceiveCount:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 1000
+    Description: >
+      Number of times a message is delivered before being sent to the DLQ.
+      Set low (3–5) for idempotent processing. Set higher only if your
+      processing has transient failures that resolve on retry.
+
+  BatchSize:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 10000
+    Description: >
+      Messages per Lambda invocation. Standard: 1–10000. FIFO: 1–10.
+      Larger batches = fewer Lambda invocations = lower cost.
+      Smaller batches = faster per-message processing latency.
+
+  MaxBatchingWindowSeconds:
+    Type: Number
+    Default: 30
+    MinValue: 0
+    MaxValue: 300
+    Description: >
+      Seconds Lambda waits to accumulate a full batch before invoking.
+      0 = invoke immediately when any message arrives.
+      1–300 = wait up to N seconds to fill the batch.
+
+  EnableFifoQueue:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Also create a FIFO queue for ordered, exactly-once processing.
+      FIFO queues: name ends in .fifo, max 300 TPS (3000 with batching),
+      require MessageGroupId and MessageDeduplicationId on every send.
+
+Conditions:
+  IsProd:          !Equals [!Ref Stage, prod]
+  HasConsumerLambda: !Not [!Equals [!Ref ConsumerLambdaArn, ""]]
+  CreateFifo:      !Equals [!Ref EnableFifoQueue, "true"]
+
+Mappings:
+  StageConfig:
+    dev:
+      DLQRetentionDays: 3              # keep DLQ messages 3 days in dev
+      AlarmDLQThreshold: 1
+      AlarmAgeThreshold: 300           # 5 minutes
+    staging:
+      DLQRetentionDays: 7
+      AlarmDLQThreshold: 1
+      AlarmAgeThreshold: 180
+    prod:
+      DLQRetentionDays: 14             # 14 days in prod for thorough investigation
+      AlarmDLQThreshold: 1             # alarm on first DLQ message
+      AlarmAgeThreshold: 60            # alarm if messages sit unprocessed > 60 seconds
+
+
+# ==============================================================
+# RESOURCES
+# ==============================================================
+Resources:
+
+  # ============================================================
+  # 1. DEAD LETTER QUEUE (DLQ)
+  # ============================================================
+  # Receives messages that failed processing maxReceiveCount times.
+  # ALWAYS create a DLQ — without it, poison messages are silently
+  # dropped after max retries, making failures invisible.
+  #
+  # What to do with DLQ messages in production:
+  #   - Alert on any DLQ message (see alarm below)
+  #   - Inspect the message + error logs to find the root cause
+  #   - Fix the bug or data issue
+  #   - Redrive (replay) the message back to the main queue via
+  #     SQS console: Queue → Start DLQ redrive
+  # ============================================================
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Stage}-dlq"
+
+      # Keep DLQ messages longer than the main queue —
+      # you need time to investigate and replay them.
+      MessageRetentionPeriod: !Select
+        - 0
+        - - !If
+            - IsProd
+            - 1209600      # 14 days (prod)
+            - 259200       # 3 days (dev/staging)
+
+      # Encrypt DLQ at rest — it contains failed production messages
+      SqsManagedSseEnabled: true
+
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+        - Key: App
+          Value: !Ref AppName
+        - Key: Purpose
+          Value: dead-letter-queue
+
+
+  # ============================================================
+  # 2. MAIN STANDARD QUEUE
+  # ============================================================
+  # The primary work queue. Producers send messages here;
+  # the Lambda consumer processes and deletes them.
+  # Standard queue: at-least-once delivery, best-effort ordering,
+  # unlimited throughput.
+  # ============================================================
+  MainQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Stage}-orders-queue"
+
+      # ── Visibility timeout ──────────────────────────────────────
+      # While a consumer has received the message and is processing it,
+      # the message is invisible to all other consumers.
+      # Rule: set to >= 6× your Lambda function timeout.
+      # If Lambda runs for 30s set this to 180s minimum.
+      VisibilityTimeout: !Ref VisibilityTimeoutSeconds
+
+      # ── Message retention ───────────────────────────────────────
+      # Unprocessed messages are kept this long before being discarded.
+      # 60s minimum — 1209600s (14 days) maximum.
+      MessageRetentionPeriod: !Ref MessageRetentionSeconds
+
+      # ── Long polling ────────────────────────────────────────────
+      # ReceiveMessage call waits up to 20s for a message.
+      # Reduces empty responses, lowers API call costs.
+      # Lambda triggers use long polling automatically — this setting
+      # applies only to manual SDK ReceiveMessage calls.
+      ReceiveMessageWaitTimeSeconds: 20
+
+      # ── Delay queue ─────────────────────────────────────────────
+      # All new messages are hidden for this many seconds (0–900).
+      # Use case: order placed → wait 30s before processing (let DB commit settle).
+      DelaySeconds: 0
+
+      # ── Max message size ────────────────────────────────────────
+      MaximumMessageSize: 262144          # 256 KB (SQS hard maximum)
+
+      # ── DLQ redrive policy ──────────────────────────────────────
+      # After maxReceiveCount failed attempts, the message moves to the DLQ.
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+
+      # ── Encryption ──────────────────────────────────────────────
+      # SSE-SQS: AWS-managed keys, free, recommended default.
+      # For KMS-managed keys (audit trail, cross-account): comment this
+      # out and add: KmsMasterKeyId: alias/aws/sqs
+      SqsManagedSseEnabled: true
+
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+        - Key: App
+          Value: !Ref AppName
+
+
+  # ============================================================
+  # 3. QUEUE POLICY — access control on the queue
+  # ============================================================
+  # Resource-based policy attached to the queue.
+  # Required when SNS, EventBridge, or another account needs to send.
+  # Without this, only the queue owner's IAM identities can use it.
+  # ============================================================
+  MainQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref MainQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+
+          # ── Allow SNS to publish to this queue ────────────────
+          # SNS needs this to deliver messages from a topic subscription.
+          # Condition: scope to a specific SNS topic ARN to prevent
+          # other topics in the account from writing here accidentally.
+          - Sid: AllowSNSPublish
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt MainQueue.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${AppName}-${Stage}-*"
+
+          # ── Allow EventBridge to publish to this queue ─────────
+          - Sid: AllowEventBridgePublish
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt MainQueue.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/*"
+
+          # ── Enforce HTTPS-only access ──────────────────────────
+          # Deny any API call that does not use TLS.
+          - Sid: DenyHTTP
+            Effect: Deny
+            Principal: "*"
+            Action: sqs:*
+            Resource: !GetAtt MainQueue.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+
+  # ============================================================
+  # 4. LAMBDA EVENT SOURCE MAPPING — wires the queue to Lambda
+  # ============================================================
+  LambdaEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: HasConsumerLambda
+    Properties:
+      EventSourceArn: !GetAtt MainQueue.Arn
+      FunctionName: !Ref ConsumerLambdaArn
+
+      # ── Batch settings ─────────────────────────────────────────
+      BatchSize: !Ref BatchSize
+      MaximumBatchingWindowInSeconds: !Ref MaxBatchingWindowSeconds
+
+      # ── Partial batch failure ──────────────────────────────────
+      # When your Lambda returns:
+      #   { batchItemFailures: [{ itemIdentifier: "<messageId>" }] }
+      # SQS only requeues the FAILED messages. Successful ones are deleted.
+      # Without this, ANY failure in a batch causes all 10 messages to retry.
+      # Best practice: always enable this for SQS triggers.
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+      # ── Message filter ──────────────────────────────────────────
+      # Only invoke Lambda for messages that match this JSON pattern.
+      # Reduces invocations and cost for mixed-payload queues.
+      # Pattern operators: exact match, prefix, suffix, numeric range, exists.
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"body": {"eventType": ["ORDER_PLACED", "ORDER_UPDATED", "ORDER_CANCELLED"]}}'
+
+      # ── Concurrency limit ───────────────────────────────────────
+      # Maximum number of concurrent Lambda invocations reading this queue.
+      # Protects downstream resources (DB, external API) from being overwhelmed.
+      # Range: 2–1000. Leave unset to use function's full reserved concurrency.
+      ScalingConfig:
+        MaximumConcurrency: !If [IsProd, 50, 10]
+
+      Enabled: true
+
+
+  # ============================================================
+  # 5. FIFO QUEUE (optional) — ordered, exactly-once processing
+  # ============================================================
+  # Use FIFO when message ORDER matters within a group.
+  # Example: order status updates PLACED → SHIPPED → DELIVERED
+  # must be processed in that sequence for each order.
+  #
+  # Differences from Standard:
+  #   Name MUST end in .fifo
+  #   Every send requires: MessageGroupId + MessageDeduplicationId
+  #   MessageGroupId: all messages with same group ID are ordered
+  #   MessageDeduplicationId: deduplication within 5-minute window
+  #   Throughput: 300 TPS (3000 TPS with batching)
+  #   Lambda batch size: max 10 (not 10000)
+  # ============================================================
+  FifoQueue:
+    Type: AWS::SQS::Queue
+    Condition: CreateFifo
+    Properties:
+      QueueName: !Sub "${AppName}-${Stage}-orders.fifo"
+      FifoQueue: true
+
+      # ContentBasedDeduplication: SQS uses SHA-256 hash of body as dedup ID.
+      # Set true if you want automatic deduplication without providing IDs.
+      # Set false if you supply MessageDeduplicationId explicitly per message
+      # (gives you full control over what counts as a duplicate).
+      ContentBasedDeduplication: false
+
+      # DeduplicationScope:
+      #   Queue        — deduplication across the entire queue (default)
+      #   MessageGroup — deduplication per message group only
+      DeduplicationScope: Queue
+
+      # FifoThroughputLimit:
+      #   PerQueue       — 300 TPS for the whole queue (default)
+      #   PerMessageGroupId — 300 TPS per group (higher aggregate throughput)
+      FifoThroughputLimit: PerQueue
+
+      VisibilityTimeout: !Ref VisibilityTimeoutSeconds
+      MessageRetentionPeriod: !Ref MessageRetentionSeconds
+      ReceiveMessageWaitTimeSeconds: 20
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FifoDLQ.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+      SqsManagedSseEnabled: true
+
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+
+  # FIFO DLQ — must also be a FIFO queue
+  FifoDLQ:
+    Type: AWS::SQS::Queue
+    Condition: CreateFifo
+    Properties:
+      QueueName: !Sub "${AppName}-${Stage}-orders-dlq.fifo"
+      FifoQueue: true
+      ContentBasedDeduplication: false
+      MessageRetentionPeriod: 1209600    # 14 days
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+
+
+  # ============================================================
+  # 6. CLOUDWATCH ALARMS
+  # ============================================================
+
+  # ── Alarm: DLQ has messages ────────────────────────────────
+  # ANY message in the DLQ means a message failed all retries.
+  # Treat this as a bug requiring immediate investigation in prod.
+  DLQDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-sqs-dlq-depth"
+      AlarmDescription: Messages are accumulating in the Dead Letter Queue — processing failures detected
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeadLetterQueue.QueueName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !FindInMap [StageConfig, !Ref Stage, AlarmDLQThreshold]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: messages not being consumed (queue growing) ────
+  # ApproximateNumberOfMessagesVisible growing means the consumer
+  # is slower than the producer — Lambda concurrency too low,
+  # or consumer is erroring and messages are becoming visible again.
+  QueueDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-sqs-queue-depth"
+      AlarmDescription: SQS queue depth is growing — consumer may be falling behind
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt MainQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: !If [IsProd, 1000, 500]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: oldest message age ──────────────────────────────
+  # ApproximateAgeOfOldestMessage = how long the oldest unprocessed
+  # message has been sitting. Measures consumer lag in seconds.
+  # If this grows, messages are not being consumed fast enough.
+  MessageAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-sqs-message-age"
+      AlarmDescription: Oldest SQS message is too old — consumer is lagging behind
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt MainQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: !FindInMap [StageConfig, !Ref Stage, AlarmAgeThreshold]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: high number of in-flight messages ──────────────
+  # ApproximateNumberOfMessagesNotVisible = messages currently
+  # being processed (received but not yet deleted or returned).
+  # Very high in-flight count can indicate: Lambda invocations stuck,
+  # Lambda crashing after receive (reappear after VisibilityTimeout),
+  # or a processing bottleneck.
+  InFlightAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-sqs-in-flight"
+      AlarmDescription: High number of in-flight SQS messages — possible processing stall
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesNotVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt MainQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !If [IsProd, 5000, 1000]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+
+# ==============================================================
+# OUTPUTS
+# ==============================================================
+Outputs:
+
+  MainQueueUrl:
+    Description: Main SQS queue URL (use this in SDK clients to send messages)
+    Value: !Ref MainQueue
+    Export:
+      Name: !Sub "${AppName}-${Stage}-MainQueueUrl"
+
+  MainQueueArn:
+    Description: Main SQS queue ARN (use in IAM policies and event source mappings)
+    Value: !GetAtt MainQueue.Arn
+    Export:
+      Name: !Sub "${AppName}-${Stage}-MainQueueArn"
+
+  MainQueueName:
+    Description: Main SQS queue name
+    Value: !GetAtt MainQueue.QueueName
+    Export:
+      Name: !Sub "${AppName}-${Stage}-MainQueueName"
+
+  DLQUrl:
+    Description: Dead Letter Queue URL
+    Value: !Ref DeadLetterQueue
+    Export:
+      Name: !Sub "${AppName}-${Stage}-DLQUrl"
+
+  DLQArn:
+    Description: Dead Letter Queue ARN
+    Value: !GetAtt DeadLetterQueue.Arn
+    Export:
+      Name: !Sub "${AppName}-${Stage}-DLQArn"
+
+  FifoQueueUrl:
+    Description: FIFO queue URL
+    Condition: CreateFifo
+    Value: !Ref FifoQueue
+    Export:
+      Name: !Sub "${AppName}-${Stage}-FifoQueueUrl"
+
+  FifoQueueArn:
+    Description: FIFO queue ARN
+    Condition: CreateFifo
+    Value: !GetAtt FifoQueue.Arn
+    Export:
+      Name: !Sub "${AppName}-${Stage}-FifoQueueArn"

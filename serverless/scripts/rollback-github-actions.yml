@@ -1,0 +1,537 @@
+# ==============================================================================
+# rollback-github-actions.yml — GitHub Actions: Auto-rollback on deploy failure
+# ==============================================================================
+# Save this file at:  .github/workflows/rollback.yml
+#
+# HOW ROLLBACK WORKS (same 3-tier strategy as GitLab pipeline):
+#
+#   Tier 1 — Serverless Framework rollback (PRIMARY)
+#   ─────────────────────────────────────────────────
+#   serverless rollback --timestamp <previous-deployment-ts>
+#   Re-deploys the previous CloudFormation stack + Lambda zips stored in S3.
+#   Restores EVERYTHING: Lambda code, API Gateway, IAM roles, SQS, etc.
+#
+#   Tier 2 — Lambda alias pointer swap (FALLBACK)
+#   ──────────────────────────────────────────────
+#   aws lambda update-alias --function-version <prev>
+#   Instantly points the production alias to the previous Lambda version.
+#   Restores Lambda code ONLY — does not restore infra changes.
+#
+#   Tier 3 — CloudFormation stack recovery (LAST RESORT)
+#   ──────────────────────────────────────────────────────
+#   aws cloudformation cancel-update-stack / continue-update-rollback
+#   CloudFormation rolls back the stack to its last stable state.
+#   Use when the stack is stuck in UPDATE_FAILED or ROLLBACK_FAILED.
+#
+# TRIGGERS:
+#   workflow_call  — called from deploy.yml when deploy job fails
+#   workflow_dispatch — manually triggered from GitHub Actions UI
+#
+# REQUIRED SECRETS (GitHub → Settings → Secrets → Actions):
+#   AWS_ACCESS_KEY_ID        IAM deployer key ID
+#   AWS_SECRET_ACCESS_KEY    IAM deployer secret
+#   SLACK_WEBHOOK_URL        (optional) Slack webhook for alerts
+#
+# REQUIRED VARIABLES (GitHub → Settings → Variables → Actions):
+#   AWS_REGION               e.g. ap-south-1
+#   DEV_API_URL              https://<id>.execute-api.<region>.amazonaws.com/dev
+#   STAGING_API_URL          https://<id>.execute-api.<region>.amazonaws.com/staging
+#   PROD_API_URL             https://api.myapp.com
+# ==============================================================================
+
+name: Rollback
+
+on:
+  # ── Called by deploy.yml on failure ───────────────────────────────────────
+  workflow_call:
+    inputs:
+      stage:
+        required: true
+        type: string
+        description: "Stage to roll back (dev | staging | prod)"
+      reason:
+        required: false
+        type: string
+        default: "Automatic rollback triggered by deploy failure"
+        description: "Human-readable reason for the rollback"
+      rollback_tier:
+        required: false
+        type: string
+        default: "1"
+        description: "Rollback tier to use: 1 (serverless), 2 (alias), 3 (cloudformation)"
+
+  # ── Manually triggered from GitHub Actions UI ─────────────────────────────
+  workflow_dispatch:
+    inputs:
+      stage:
+        required: true
+        type: choice
+        description: "Stage to roll back"
+        options: [dev, staging, prod]
+        default: prod
+      reason:
+        required: false
+        type: string
+        default: "Manual rollback"
+      rollback_tier:
+        required: false
+        type: choice
+        description: "Rollback tier"
+        options: ["1", "2", "3"]
+        default: "1"
+
+# Cancel any in-progress rollback for the same stage
+# (prevents two rollbacks running simultaneously)
+concurrency:
+  group: rollback-${{ inputs.stage }}
+  cancel-in-progress: false    # never cancel a rollback in progress
+
+env:
+  NODE_VERSION: "20"
+  SLS_TELEMETRY_DISABLED: "1"
+  SLS_NOTIFICATIONS_MODE: "off"
+
+
+# ==============================================================================
+# JOB 1 — PRE-ROLLBACK CHECK
+# ==============================================================================
+jobs:
+  pre-rollback-check:
+    name: "🔍 Pre-rollback check (${{ inputs.stage }})"
+    runs-on: ubuntu-latest
+    outputs:
+      rollback_timestamp: ${{ steps.resolve.outputs.rollback_timestamp }}
+      service_name:       ${{ steps.resolve.outputs.service_name }}
+      stack_name:         ${{ steps.resolve.outputs.stack_name }}
+      stack_status:       ${{ steps.resolve.outputs.stack_status }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ vars.AWS_REGION }}
+
+      - name: Resolve rollback target
+        id: resolve
+        run: |
+          # ── Read service name from serverless.yml ─────────────────────────
+          SERVICE=$(grep -m1 '^service:' serverless.yml | awk '{print $2}' | tr -d "'\"")
+          STAGE="${{ inputs.stage }}"
+          STACK="${SERVICE}-${STAGE}"
+          echo "service_name=${SERVICE}" >> "$GITHUB_OUTPUT"
+          echo "stack_name=${STACK}"     >> "$GITHUB_OUTPUT"
+          echo "Service: ${SERVICE} | Stack: ${STACK}"
+
+          # ── Check CloudFormation stack status ─────────────────────────────
+          STATUS=$(aws cloudformation describe-stacks \
+            --stack-name "${STACK}" \
+            --query "Stacks[0].StackStatus" \
+            --output text 2>/dev/null || echo "STACK_NOT_FOUND")
+          echo "stack_status=${STATUS}" >> "$GITHUB_OUTPUT"
+          echo "CloudFormation stack status: ${STATUS}"
+
+          # ── Try to get rollback timestamp from deploy state file ──────────
+          STATE_FILE=".deploy-state/${STAGE}-last-success.json"
+          ROLLBACK_TS=""
+          if [ -f "${STATE_FILE}" ]; then
+            ROLLBACK_TS=$(jq -r '.rollbackTimestamp // empty' "${STATE_FILE}" 2>/dev/null || echo "")
+            echo "Rollback timestamp from state file: ${ROLLBACK_TS}"
+          fi
+
+          # ── If not in state file, fetch from Serverless deploy list ───────
+          if [ -z "${ROLLBACK_TS}" ]; then
+            echo "State file not found or timestamp missing — fetching deploy history..."
+            ALL_TS=$(./node_modules/.bin/serverless deploy list \
+              --stage "${STAGE}" 2>/dev/null \
+              | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z' \
+              | sort -r || echo "")
+
+            if [ -z "${ALL_TS}" ]; then
+              echo "::error::No deployments found for stage '${STAGE}' — nothing to roll back to"
+              exit 1
+            fi
+
+            TS_COUNT=$(echo "${ALL_TS}" | wc -l | tr -d ' ')
+            echo "Found ${TS_COUNT} deployment(s)"
+
+            if [ "${TS_COUNT}" -lt 2 ]; then
+              echo "::error::Only 1 deployment exists for '${STAGE}' — no previous version available"
+              exit 1
+            fi
+
+            ROLLBACK_TS=$(echo "${ALL_TS}" | sed -n '2p')
+          fi
+
+          echo "rollback_timestamp=${ROLLBACK_TS}" >> "$GITHUB_OUTPUT"
+          echo "✓ Rollback target resolved: ${ROLLBACK_TS}"
+
+      - name: Print rollback summary
+        run: |
+          echo "=============================="
+          echo "  ROLLBACK PLAN"
+          echo "=============================="
+          echo "  Stage      : ${{ inputs.stage }}"
+          echo "  Reason     : ${{ inputs.reason }}"
+          echo "  Tier       : ${{ inputs.rollback_tier }}"
+          echo "  Target TS  : ${{ steps.resolve.outputs.rollback_timestamp }}"
+          echo "  Stack      : ${{ steps.resolve.outputs.stack_name }}"
+          echo "  Stack state: ${{ steps.resolve.outputs.stack_status }}"
+          echo "  Triggered  : ${{ github.actor }}"
+          echo "=============================="
+
+
+  # ============================================================================
+  # JOB 2 — TIER 1: Serverless Framework rollback (PRIMARY)
+  # ============================================================================
+  rollback-tier1-serverless:
+    name: "⏪ Tier 1 — Serverless rollback (${{ inputs.stage }})"
+    runs-on: ubuntu-latest
+    needs: pre-rollback-check
+    if: inputs.rollback_tier == '1'
+    environment:
+      name: ${{ inputs.stage }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ vars.AWS_REGION }}
+
+      - name: Execute Serverless rollback
+        run: |
+          STAGE="${{ inputs.stage }}"
+          ROLLBACK_TS="${{ needs.pre-rollback-check.outputs.rollback_timestamp }}"
+
+          echo "Running: serverless rollback --stage ${STAGE} --timestamp ${ROLLBACK_TS}"
+          ./node_modules/.bin/serverless rollback \
+            --stage "${STAGE}" \
+            --timestamp "${ROLLBACK_TS}" \
+            --verbose
+
+      - name: Verify Lambda function states
+        run: |
+          SERVICE="${{ needs.pre-rollback-check.outputs.service_name }}"
+          STAGE="${{ inputs.stage }}"
+
+          # Wait for all Lambda updates to settle
+          echo "Waiting 15s for Lambda updates to propagate..."
+          sleep 15
+
+          FUNCTIONS=$(aws lambda list-functions \
+            --query "Functions[?starts_with(FunctionName,'${SERVICE}-${STAGE}')].FunctionName" \
+            --output text 2>/dev/null || echo "")
+
+          FAILURES=0
+          for FN in ${FUNCTIONS}; do
+            STATE=$(aws lambda get-function \
+              --function-name "${FN}" \
+              --query "Configuration.State" \
+              --output text 2>/dev/null || echo "Unknown")
+            LAST_UPDATE=$(aws lambda get-function \
+              --function-name "${FN}" \
+              --query "Configuration.LastUpdateStatus" \
+              --output text 2>/dev/null || echo "Unknown")
+            if [ "${STATE}" = "Active" ]; then
+              echo "✓ ${FN} → ${STATE} (${LAST_UPDATE})"
+            else
+              echo "✗ ${FN} → ${STATE} (${LAST_UPDATE})"
+              FAILURES=$((FAILURES + 1))
+            fi
+          done
+
+          if [ "${FAILURES}" -gt 0 ]; then
+            echo "::error::${FAILURES} function(s) not healthy after rollback"
+            exit 1
+          fi
+
+      - name: Update deploy state file
+        if: always()
+        run: |
+          mkdir -p .deploy-state
+          cat > ".deploy-state/${{ inputs.stage }}-last-success.json" <<EOF
+          {
+            "stage":         "${{ inputs.stage }}",
+            "status":        "rolled-back",
+            "rolledBackAt":  "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "rolledBackTo":  "${{ needs.pre-rollback-check.outputs.rollback_timestamp }}",
+            "reason":        "${{ inputs.reason }}",
+            "triggeredBy":   "${{ github.actor }}",
+            "runId":         "${{ github.run_id }}"
+          }
+          EOF
+
+      - name: Upload state artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollback-state-${{ inputs.stage }}-${{ github.run_id }}
+          path: .deploy-state/
+          retention-days: 30
+
+
+  # ============================================================================
+  # JOB 3 — TIER 2: Lambda alias swap (FALLBACK — code only)
+  # ============================================================================
+  rollback-tier2-lambda-alias:
+    name: "⚡ Tier 2 — Lambda alias rollback (${{ inputs.stage }})"
+    runs-on: ubuntu-latest
+    needs: pre-rollback-check
+    if: inputs.rollback_tier == '2'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ vars.AWS_REGION }}
+
+      - name: Roll back Lambda aliases to previous version
+        run: |
+          SERVICE="${{ needs.pre-rollback-check.outputs.service_name }}"
+          STAGE="${{ inputs.stage }}"
+          ALIAS="${STAGE}"
+          FAILURES=0
+
+          FUNCTIONS=$(aws lambda list-functions \
+            --query "Functions[?starts_with(FunctionName,'${SERVICE}-${STAGE}')].FunctionName" \
+            --output text 2>/dev/null || echo "")
+
+          if [ -z "${FUNCTIONS}" ]; then
+            echo "::error::No functions found for ${SERVICE}-${STAGE}"
+            exit 1
+          fi
+
+          for FN in ${FUNCTIONS}; do
+            echo "--- ${FN} ---"
+
+            # Get the version the alias currently points to
+            CURRENT_VERSION=$(aws lambda get-alias \
+              --function-name "${FN}" --name "${ALIAS}" \
+              --query "FunctionVersion" --output text 2>/dev/null || echo "")
+
+            # Get all published versions sorted newest first; pick the one before current
+            PREV_VERSION=$(aws lambda list-versions-by-function \
+              --function-name "${FN}" \
+              --query "reverse(sort_by(Versions[?Version!='\$LATEST'], &LastModified))[*].Version" \
+              --output text 2>/dev/null \
+              | tr '\t' '\n' \
+              | grep -v "^${CURRENT_VERSION}$" \
+              | head -1 || echo "")
+
+            if [ -z "${PREV_VERSION}" ]; then
+              echo "  ::warning:: No previous version for ${FN} — skipping"
+              FAILURES=$((FAILURES + 1))
+              continue
+            fi
+
+            echo "  ${ALIAS}: ${CURRENT_VERSION} → ${PREV_VERSION}"
+            aws lambda update-alias \
+              --function-name "${FN}" \
+              --name "${ALIAS}" \
+              --function-version "${PREV_VERSION}" \
+              --description "Rolled back by GH Actions run ${{ github.run_id }}" \
+              > /dev/null
+
+            aws lambda wait function-updated --function-name "${FN}" 2>/dev/null || true
+            echo "  ✓ Alias updated"
+          done
+
+          [ "${FAILURES}" -eq 0 ] || exit 1
+
+
+  # ============================================================================
+  # JOB 4 — TIER 3: CloudFormation stack recovery (LAST RESORT)
+  # ============================================================================
+  rollback-tier3-cloudformation:
+    name: "🏗️ Tier 3 — CloudFormation recovery (${{ inputs.stage }})"
+    runs-on: ubuntu-latest
+    needs: pre-rollback-check
+    if: inputs.rollback_tier == '3'
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ vars.AWS_REGION }}
+
+      - name: CloudFormation stack recovery
+        run: |
+          STACK="${{ needs.pre-rollback-check.outputs.stack_name }}"
+          STATUS="${{ needs.pre-rollback-check.outputs.stack_status }}"
+          echo "Stack: ${STACK} | Status: ${STATUS}"
+
+          # Print recent events
+          aws cloudformation describe-stack-events \
+            --stack-name "${STACK}" \
+            --query "StackEvents[:10].[Timestamp,LogicalResourceId,ResourceStatus,ResourceStatusReason]" \
+            --output table 2>/dev/null || true
+
+          case "${STATUS}" in
+            UPDATE_ROLLBACK_FAILED)
+              echo "Resuming stalled rollback..."
+              aws cloudformation continue-update-rollback --stack-name "${STACK}" || true ;;
+            UPDATE_IN_PROGRESS*)
+              echo "Cancelling in-progress update..."
+              aws cloudformation cancel-update-stack --stack-name "${STACK}" || true ;;
+            UPDATE_ROLLBACK_COMPLETE|UPDATE_COMPLETE|CREATE_COMPLETE)
+              echo "Stack is already stable (${STATUS}) — no action needed" ; exit 0 ;;
+            STACK_NOT_FOUND)
+              echo "::error::Stack ${STACK} not found" ; exit 1 ;;
+            *)
+              echo "::warning::Status '${STATUS}' — review manually" ; exit 1 ;;
+          esac
+
+          # Wait for stable state
+          for i in $(seq 1 40); do   # up to 10 minutes (40 × 15s)
+            sleep 15
+            STATUS=$(aws cloudformation describe-stacks \
+              --stack-name "${STACK}" \
+              --query "Stacks[0].StackStatus" \
+              --output text 2>/dev/null || echo "UNKNOWN")
+            echo "${i}: ${STATUS}"
+            case "${STATUS}" in
+              UPDATE_ROLLBACK_COMPLETE|UPDATE_COMPLETE|CREATE_COMPLETE)
+                echo "✓ Stack stabilised: ${STATUS}" ; exit 0 ;;
+              *FAILED*)
+                echo "::error::Stack stuck in ${STATUS}" ; exit 1 ;;
+            esac
+          done
+          echo "::error::Timed out waiting for stack to stabilise"
+          exit 1
+
+
+  # ============================================================================
+  # JOB 5 — POST-ROLLBACK VERIFICATION
+  # ============================================================================
+  post-rollback-verify:
+    name: "✅ Post-rollback verification (${{ inputs.stage }})"
+    runs-on: ubuntu-latest
+    needs:
+      - pre-rollback-check
+      - rollback-tier1-serverless
+    if: |
+      always() &&
+      needs.rollback-tier1-serverless.result != 'skipped'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install curl/bash tools
+        run: sudo apt-get install -y curl jq
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ vars.AWS_REGION }}
+
+      - name: Health check — Lambda states
+        run: |
+          bash scripts/healthcheck.sh "${{ inputs.stage }}"
+
+      - name: Smoke test — live endpoints
+        run: |
+          bash scripts/smoke-test.sh "${{ inputs.stage }}"
+        env:
+          DEV_API_URL:     ${{ vars.DEV_API_URL }}
+          STAGING_API_URL: ${{ vars.STAGING_API_URL }}
+          PROD_API_URL:    ${{ vars.PROD_API_URL }}
+        continue-on-error: true    # smoke fail after rollback = warning, not blocker
+
+
+  # ============================================================================
+  # JOB 6 — NOTIFY
+  # ============================================================================
+  notify:
+    name: "📣 Notify team"
+    runs-on: ubuntu-latest
+    needs:
+      - pre-rollback-check
+      - rollback-tier1-serverless
+      - post-rollback-verify
+    if: always()
+
+    steps:
+      - name: Determine outcome
+        id: outcome
+        run: |
+          if [[ "${{ needs.rollback-tier1-serverless.result }}" == "success" && \
+                "${{ needs.post-rollback-verify.result }}" != "failure" ]]; then
+            echo "status=success" >> "$GITHUB_OUTPUT"
+            echo "emoji=✅"        >> "$GITHUB_OUTPUT"
+            echo "color=good"      >> "$GITHUB_OUTPUT"
+            echo "msg=Rollback SUCCEEDED on \`${{ inputs.stage }}\`" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failure"  >> "$GITHUB_OUTPUT"
+            echo "emoji=🔥"        >> "$GITHUB_OUTPUT"
+            echo "color=danger"    >> "$GITHUB_OUTPUT"
+            echo "msg=Rollback FAILED on \`${{ inputs.stage }}\` — MANUAL ACTION REQUIRED" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Slack notification
+        if: env.SLACK_WEBHOOK_URL != ''
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          curl -sf -X POST "${SLACK_WEBHOOK_URL}" \
+            -H "Content-type: application/json" \
+            --data "{
+              \"attachments\": [{
+                \"color\": \"${{ steps.outcome.outputs.color }}\",
+                \"title\": \"${{ steps.outcome.outputs.emoji }} Rollback — ${{ github.repository }}\",
+                \"text\": \"${{ steps.outcome.outputs.msg }}\",
+                \"fields\": [
+                  {\"title\":\"Stage\",     \"value\":\"${{ inputs.stage }}\",          \"short\":true},
+                  {\"title\":\"Tier\",      \"value\":\"${{ inputs.rollback_tier }}\",   \"short\":true},
+                  {\"title\":\"Reason\",    \"value\":\"${{ inputs.reason }}\",          \"short\":false},
+                  {\"title\":\"Triggered\", \"value\":\"${{ github.actor }}\",           \"short\":true},
+                  {\"title\":\"Run\",       \"value\":\"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\", \"short\":false}
+                ]
+              }]
+            }" || true
+
+      - name: Create GitHub deployment status
+        uses: actions/github-script@v7
+        if: always()
+        with:
+          script: |
+            const status = "${{ steps.outcome.outputs.status }}" === "success"
+              ? "success" : "failure";
+            console.log(`Rollback outcome: ${status}`);
+            // Optionally create a GitHub Deployment record here

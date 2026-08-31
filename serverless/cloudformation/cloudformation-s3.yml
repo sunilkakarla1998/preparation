@@ -1,0 +1,486 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CloudFormation template — AWS S3: complete production reference.
+  Covers a private bucket with versioning, lifecycle rules, replication,
+  event notifications, bucket policy, CORS, access logging, and alarms.
+
+# ==============================================================
+# DEPLOY
+#   aws cloudformation deploy \
+#     --template-file cloudformation/cloudformation-s3.yml \
+#     --stack-name myapp-s3-dev \
+#     --parameter-overrides Stage=dev AppName=myapp \
+#     --capabilities CAPABILITY_NAMED_IAM \
+#     --region ap-south-1
+#
+# DELETE
+#   NOTE: CloudFormation CANNOT delete a bucket that has objects in it.
+#   Empty the bucket first:
+#     aws s3 rm s3://myapp-dev-uploads --recursive
+#   Then delete the stack:
+#     aws cloudformation delete-stack --stack-name myapp-s3-dev
+# ==============================================================
+
+Parameters:
+
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment stage
+
+  AppName:
+    Type: String
+    Default: myapp
+    Description: Application name prefix for all resource names
+
+  EnableVersioning:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Enable S3 Versioning — keeps every version of every object.
+      Required for cross-region replication and MFA delete.
+      Cannot be fully disabled once enabled (only Suspended).
+
+  EnableReplication:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Enable cross-region replication to a disaster-recovery bucket.
+      Requires versioning to be enabled on both source and destination.
+
+  ReplicationDestinationBucket:
+    Type: String
+    Default: ""
+    Description: ARN of the destination bucket for replication (e.g. arn:aws:s3:::myapp-prod-uploads-dr)
+
+  NotificationLambdaArn:
+    Type: String
+    Default: ""
+    Description: >
+      ARN of a Lambda function to notify on s3:ObjectCreated events.
+      Leave empty to skip event notification wiring.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 90
+    AllowedValues: [30, 60, 90, 180, 365]
+    Description: Days to retain S3 access logs in the logging bucket
+
+Conditions:
+  IsProd:              !Equals [!Ref Stage, prod]
+  UseVersioning:       !Equals [!Ref EnableVersioning, "true"]
+  UseReplication:      !And
+    - !Equals [!Ref EnableReplication, "true"]
+    - !Not [!Equals [!Ref ReplicationDestinationBucket, ""]]
+  HasNotificationLambda: !Not [!Equals [!Ref NotificationLambdaArn, ""]]
+
+Mappings:
+  StageConfig:
+    dev:
+      NoncurrentVersionExpireDays: 7       # delete old versions after 7 days in dev
+      TransitionDays: 30                   # move to IA after 30 days
+      ExpirationDays: 90                   # delete objects after 90 days in dev
+    staging:
+      NoncurrentVersionExpireDays: 30
+      TransitionDays: 60
+      ExpirationDays: 180
+    prod:
+      NoncurrentVersionExpireDays: 90
+      TransitionDays: 90
+      ExpirationDays: 3650                 # 10 years for compliance
+
+
+# ==============================================================
+# RESOURCES
+# ==============================================================
+Resources:
+
+  # ============================================================
+  # 1. ACCESS LOGGING BUCKET
+  # ============================================================
+  # S3 access logs record every request made to the main bucket.
+  # Stored in a SEPARATE dedicated bucket — you cannot log a bucket
+  # to itself. Logs are useful for security audits, cost analysis
+  # (which objects are accessed most), and compliance requirements.
+  # ============================================================
+  AccessLogsBucket:
+    Type: AWS::S3::Bucket
+    # DeletionPolicy: Retain keeps the bucket even when the stack is deleted.
+    # Useful for access logs that you want to preserve for post-mortem.
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub "${AppName}-${Stage}-access-logs"
+
+      # Access logs bucket itself should NOT have access logging
+      # (avoid infinite loop). Only block public access — nothing else needed.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldLogs
+            Status: Enabled
+            ExpirationInDays: !Ref LogRetentionDays
+
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+        - Key: Purpose
+          Value: access-logs
+
+
+  # ============================================================
+  # 2. MAIN UPLOAD BUCKET
+  # ============================================================
+  # The primary application bucket. All settings are explained inline.
+  # ============================================================
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub "${AppName}-${Stage}-uploads"
+
+      # ── Block all public access ───────────────────────────────
+      # All four settings must be true for a completely private bucket.
+      # Never disable these for a bucket containing user data.
+      # Use pre-signed URLs to grant temporary access to specific objects.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true           # reject PUT requests with public ACLs
+        BlockPublicPolicy: true         # reject bucket policies that grant public access
+        IgnorePublicAcls: true          # ignore any existing public ACLs
+        RestrictPublicBuckets: true     # block public/cross-account bucket access
+
+      # ── Object Ownership ──────────────────────────────────────
+      # BucketOwnerEnforced: disables ACLs entirely — only bucket policies control access.
+      # Recommended for all new buckets. Simplifies access management.
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+      # ── Versioning ────────────────────────────────────────────
+      # Keeps every version of every object.
+      # Required for: MFA Delete, cross-region replication, accidental delete recovery.
+      # Cost: you are billed for all stored versions.
+      # Use lifecycle rules (below) to expire old versions automatically.
+      VersioningConfiguration:
+        Status: !If [UseVersioning, Enabled, Suspended]
+
+      # ── Server-side encryption ────────────────────────────────
+      # Default encryption: applied to every object uploaded without explicit SSE headers.
+      # SSE-S3 (AES256): free, AWS-managed keys.
+      # SSE-KMS: your KMS key, audit trail, cross-account access control, extra cost.
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256       # AES256 (SSE-S3) | aws:kms (SSE-KMS)
+              # KMSMasterKeyID: !Ref BucketKMSKey   # uncomment for SSE-KMS
+            BucketKeyEnabled: true       # reduces KMS API calls by 99% (cost saving)
+
+      # ── Access logging ────────────────────────────────────────
+      # Writes one log record per request to the AccessLogsBucket.
+      # LogFilePrefix groups this bucket's logs in a sub-folder.
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucket
+        LogFilePrefix: !Sub "${AppName}-${Stage}-uploads/"
+
+      # ── CORS ──────────────────────────────────────────────────
+      # Required when browsers upload directly to S3 (pre-signed PUT URL flow).
+      # Restrict AllowedOrigins in production — never use "*" with credentials.
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins:
+              - !If [IsProd, "https://myapp.com", "*"]
+            AllowedMethods: [GET, PUT, POST, DELETE, HEAD]
+            AllowedHeaders: ["*"]
+            # ExposedHeaders: headers the browser is allowed to read from the S3 response
+            ExposedHeaders:
+              - ETag
+              - x-amz-request-id
+              - x-amz-id-2
+            MaxAge: 3000                 # preflight cache duration in seconds
+
+      # ── Lifecycle Rules ───────────────────────────────────────
+      # Automatically transition or expire objects to reduce storage cost.
+      # Rules are evaluated in order; multiple rules can apply to the same object.
+      LifecycleConfiguration:
+        Rules:
+
+          # Rule 1: Transition uploads to cheaper storage tiers over time
+          - Id: TransitionUploads
+            Status: Enabled
+            Prefix: uploads/             # only applies to objects under uploads/
+            Transitions:
+              # After 90 days with no access → move to STANDARD_IA (40% cheaper)
+              # Minimum 30-day storage charge applies before transition.
+              - TransitionInDays: !FindInMap [StageConfig, !Ref Stage, TransitionDays]
+                StorageClass: STANDARD_IA
+              # After 180 days → move to GLACIER_IR (fast retrieval, very cheap)
+              - TransitionInDays: 180
+                StorageClass: GLACIER_IR
+            # ExpirationInDays: permanently delete after N days.
+            # Remove or increase this for compliance-sensitive data.
+            ExpirationInDays: !FindInMap [StageConfig, !Ref Stage, ExpirationDays]
+
+          # Rule 2: Clean up incomplete multipart uploads
+          # When an Upload() call is aborted or never completed, S3 keeps the
+          # uploaded parts indefinitely and bills for them. This rule auto-cleans them.
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7     # delete abandoned parts after 7 days
+
+          # Rule 3: Expire old object versions (only when versioning is on)
+          # Without this, every overwrite accumulates old versions forever.
+          - Id: ExpireNoncurrentVersions
+            Status: !If [UseVersioning, Enabled, Disabled]
+            NoncurrentVersionExpirationInDays: !FindInMap [StageConfig, !Ref Stage, NoncurrentVersionExpireDays]
+            # Keep the last N non-current versions regardless of age
+            NoncurrentVersionTransitions:
+              - TransitionInDays: 30
+                StorageClass: STANDARD_IA
+                NewerNoncurrentVersions: 3   # keep 3 recent versions in STANDARD_IA
+
+          # Rule 4: Expire delete markers when no non-current versions remain
+          - Id: CleanExpiredDeleteMarkers
+            Status: !If [UseVersioning, Enabled, Disabled]
+            ExpiredObjectDeleteMarker: true  # remove leftover delete markers
+
+          # Rule 5: Expire temp files quickly
+          - Id: ExpireTempFiles
+            Status: Enabled
+            Prefix: tmp/
+            ExpirationInDays: 1            # delete tmp/ objects after 1 day
+
+      # ── Event Notifications → Lambda ──────────────────────────
+      # Triggers a Lambda function when objects are created in uploads/
+      # The function could: generate thumbnails, run virus scan, parse CSV, etc.
+      NotificationConfiguration: !If
+        - HasNotificationLambda
+        - LambdaConfigurations:
+            - Event: s3:ObjectCreated:*
+              Filter:
+                S3Key:
+                  Rules:
+                    - Name: prefix
+                      Value: uploads/
+              Function: !Ref NotificationLambdaArn
+        - !Ref AWS::NoValue
+
+      # ── Replication configuration ─────────────────────────────
+      # Replicates new objects to another bucket in a different region.
+      # Use for: disaster recovery, latency (serve closer to users), compliance.
+      # Requires versioning enabled on BOTH source and destination.
+      ReplicationConfiguration: !If
+        - UseReplication
+        - Role: !GetAtt ReplicationRole.Arn
+          Rules:
+            - Id: ReplicateAll
+              Status: Enabled
+              Destination:
+                Bucket: !Ref ReplicationDestinationBucket
+                StorageClass: STANDARD
+                # ReplicationTime: replicate within 15 minutes (S3 RTC — extra cost)
+                # ReplicationTime:
+                #   Status: Enabled
+                #   Time: { Minutes: 15 }
+                # Metrics:
+                #   Status: Enabled
+                #   EventThreshold: { Minutes: 15 }
+              # Filter: replicate a specific prefix only
+              # Filter:
+              #   Prefix: uploads/
+              DeleteMarkerReplication:
+                Status: Enabled        # replicate delete markers too
+        - !Ref AWS::NoValue
+
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+        - Key: App
+          Value: !Ref AppName
+
+
+  # ============================================================
+  # 3. BUCKET POLICY
+  # ============================================================
+  # Resource-based policy attached to the bucket.
+  # Controls who can access the bucket from OUTSIDE your account
+  # and enforces security conditions (HTTPS only, etc.).
+  # ============================================================
+  UploadsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref UploadsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+
+          # ── Enforce HTTPS-only access ────────────────────────────
+          # Denies any request that does not use TLS.
+          # Prevents data interception on plaintext HTTP connections.
+          - Sid: DenyHTTP
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt UploadsBucket.Arn
+              - !Sub "${UploadsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+          # ── Deny old TLS versions ────────────────────────────────
+          - Sid: DenyOldTLS
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt UploadsBucket.Arn
+              - !Sub "${UploadsBucket.Arn}/*"
+            Condition:
+              NumericLessThan:
+                s3:TlsVersion: "1.2"
+
+          # ── Allow cross-account read (optional) ──────────────────
+          # Uncomment to allow a specific external account to read objects.
+          # - Sid: AllowCrossAccountRead
+          #   Effect: Allow
+          #   Principal:
+          #     AWS: arn:aws:iam::EXTERNAL-ACCOUNT-ID:root
+          #   Action: s3:GetObject
+          #   Resource: !Sub "${UploadsBucket.Arn}/shared/*"
+
+          # ── Allow CloudFront OAC (Origin Access Control) ─────────
+          # Restricts bucket access to a specific CloudFront distribution.
+          # Use when serving private S3 content through CloudFront.
+          # - Sid: AllowCloudFrontOAC
+          #   Effect: Allow
+          #   Principal:
+          #     Service: cloudfront.amazonaws.com
+          #   Action: s3:GetObject
+          #   Resource: !Sub "${UploadsBucket.Arn}/*"
+          #   Condition:
+          #     StringEquals:
+          #       AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/DIST-ID"
+
+
+  # ============================================================
+  # 4. REPLICATION IAM ROLE (only created when replication is on)
+  # ============================================================
+  ReplicationRole:
+    Type: AWS::IAM::Role
+    Condition: UseReplication
+    Properties:
+      RoleName: !Sub "${AppName}-${Stage}-s3-replication-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReplicationPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetReplicationConfiguration
+                  - s3:ListBucket
+                Resource: !GetAtt UploadsBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObjectVersionForReplication
+                  - s3:GetObjectVersionAcl
+                  - s3:GetObjectVersionTagging
+                Resource: !Sub "${UploadsBucket.Arn}/*"
+              - Effect: Allow
+                Action:
+                  - s3:ReplicateObject
+                  - s3:ReplicateDelete
+                  - s3:ReplicateTags
+                Resource: !Sub "${ReplicationDestinationBucket}/*"
+
+
+  # ============================================================
+  # 5. CLOUDWATCH ALARMS
+  # ============================================================
+
+  # ── Alarm: 4xx errors (auth failures, missing objects) ────
+  # Spike in 4xx can mean: broken app links, expired pre-signed URLs,
+  # ACL misconfiguration, or a scraper hitting non-existent objects.
+  Bucket4xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-s3-4xx-errors"
+      AlarmDescription: S3 bucket 4xx error rate is elevated
+      Namespace: AWS/S3
+      MetricName: 4xxErrors
+      Dimensions:
+        - Name: BucketName
+          Value: !Ref UploadsBucket
+        - Name: FilterId
+          Value: EntireBucket
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 50
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: 5xx errors (S3 service errors) ─────────────────
+  Bucket5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-s3-5xx-errors"
+      AlarmDescription: S3 bucket 5xx errors detected — AWS service issue
+      Namespace: AWS/S3
+      MetricName: 5xxErrors
+      Dimensions:
+        - Name: BucketName
+          Value: !Ref UploadsBucket
+        - Name: FilterId
+          Value: EntireBucket
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+
+# ==============================================================
+# OUTPUTS
+# ==============================================================
+Outputs:
+
+  BucketName:
+    Description: S3 uploads bucket name
+    Value: !Ref UploadsBucket
+    Export:
+      Name: !Sub "${AppName}-${Stage}-BucketName"
+
+  BucketArn:
+    Description: S3 uploads bucket ARN
+    Value: !GetAtt UploadsBucket.Arn
+    Export:
+      Name: !Sub "${AppName}-${Stage}-BucketArn"
+
+  BucketDomainName:
+    Description: S3 bucket regional domain name (use in CloudFront origin)
+    Value: !GetAtt UploadsBucket.RegionalDomainName
+    Export:
+      Name: !Sub "${AppName}-${Stage}-BucketDomainName"
+
+  AccessLogsBucketName:
+    Description: S3 access logs bucket name
+    Value: !Ref AccessLogsBucket
+    Export:
+      Name: !Sub "${AppName}-${Stage}-AccessLogsBucketName"

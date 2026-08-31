@@ -1,0 +1,518 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CloudFormation template — AWS SNS: complete production reference.
+  Covers a Standard topic with SQS + Lambda + Email subscriptions,
+  filter policies, DLQ on subscriptions, SSE encryption,
+  data protection policy, and CloudWatch alarms.
+
+# ==============================================================
+# DEPLOY
+#   aws cloudformation deploy \
+#     --template-file cloudformation/cloudformation-sns.yml \
+#     --stack-name myapp-sns-dev \
+#     --parameter-overrides Stage=dev AppName=myapp \
+#     --capabilities CAPABILITY_NAMED_IAM \
+#     --region ap-south-1
+#
+# DELETE
+#   aws cloudformation delete-stack --stack-name myapp-sns-dev
+# ==============================================================
+
+Parameters:
+
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+
+  AppName:
+    Type: String
+    Default: myapp
+
+  OpsAlertEmail:
+    Type: String
+    Default: ""
+    Description: >
+      Email address for ops alerts subscription.
+      SNS sends a confirmation email — click to confirm before messages are delivered.
+
+  OrdersWorkerLambdaArn:
+    Type: String
+    Default: ""
+    Description: ARN of a Lambda function to subscribe to the orders topic
+
+  EnableFifoTopic:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Also create a FIFO topic for ordered event delivery.
+      FIFO topics support FIFO SQS subscriptions only (no Lambda, Email, SMS).
+
+Conditions:
+  IsProd:             !Equals [!Ref Stage, prod]
+  HasOpsEmail:        !Not [!Equals [!Ref OpsAlertEmail, ""]]
+  HasLambdaSub:       !Not [!Equals [!Ref OrdersWorkerLambdaArn, ""]]
+  CreateFifoTopic:    !Equals [!Ref EnableFifoTopic, "true"]
+
+Mappings:
+  StageConfig:
+    dev:
+      AlarmFailedDeliveryThreshold: 10
+      AlarmSMSSpendThreshold: 1
+    staging:
+      AlarmFailedDeliveryThreshold: 5
+      AlarmSMSSpendThreshold: 5
+    prod:
+      AlarmFailedDeliveryThreshold: 1
+      AlarmSMSSpendThreshold: 20
+
+
+# ==============================================================
+# RESOURCES
+# ==============================================================
+Resources:
+
+  # ============================================================
+  # 1. DEAD LETTER QUEUE for subscription delivery failures
+  # ============================================================
+  # SNS retries failed deliveries to HTTP/SQS/Lambda endpoints.
+  # After all retries are exhausted, the message is sent here.
+  # Without a DLQ, undeliverable messages are silently discarded.
+  # Set this DLQ on individual subscriptions (not the topic itself).
+  # ============================================================
+  SubscriptionDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Stage}-sns-dlq"
+      MessageRetentionPeriod: 1209600     # 14 days
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+        - Key: Purpose
+          Value: sns-subscription-dlq
+
+  # Allow SNS to send messages to this DLQ
+  SubscriptionDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref SubscriptionDLQ
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt SubscriptionDLQ.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${AppName}-${Stage}-*"
+
+
+  # ============================================================
+  # 2. ORDERS SQS QUEUE (subscriber)
+  # ============================================================
+  # This queue receives copies of every matching SNS message.
+  # A Lambda worker then polls this queue for processing.
+  # SNS → SQS → Lambda is the recommended fan-out pattern:
+  #   SQS adds buffering, retry-with-DLQ, and batch processing.
+  # ============================================================
+  OrdersQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Stage}-orders-queue"
+      VisibilityTimeout: 300
+      MessageRetentionPeriod: 86400
+      ReceiveMessageWaitTimeSeconds: 20
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SubscriptionDLQ.Arn
+        maxReceiveCount: 3
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+
+  # Policy: allow SNS to write to this queue
+  OrdersQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref OrdersQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSNSPublish
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt OrdersQueue.Arn
+            # Condition: restrict to messages from this specific topic only.
+            # Without this, ANY SNS topic in the account could publish here.
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${AppName}-${Stage}-events"
+
+
+  # ============================================================
+  # 3. NOTIFICATIONS SQS QUEUE (second subscriber)
+  # ============================================================
+  NotificationsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Stage}-notifications-queue"
+      VisibilityTimeout: 120
+      MessageRetentionPeriod: 86400
+      ReceiveMessageWaitTimeSeconds: 20
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SubscriptionDLQ.Arn
+        maxReceiveCount: 3
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+
+  NotificationsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref NotificationsQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSNSPublish
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt NotificationsQueue.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${AppName}-${Stage}-events"
+
+
+  # ============================================================
+  # 4. STANDARD EVENTS TOPIC
+  # ============================================================
+  # The main fan-out topic. Publishers send one message here;
+  # all subscribers receive their own copy simultaneously.
+  # ============================================================
+  EventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AppName}-${Stage}-events"
+      DisplayName: !Sub "${AppName} Events (${Stage})"
+
+      # ── Server-side encryption ────────────────────────────────
+      # KmsMasterKeyId: "alias/aws/sns" = AWS-managed key (free, recommended default)
+      # Use a customer-managed KMS key for stricter access control / compliance.
+      KmsMasterKeyId: alias/aws/sns
+
+      # ── Delivery retry policy ─────────────────────────────────
+      # Controls how SNS retries failed HTTP/S deliveries.
+      # SQS and Lambda have their own retry mechanisms — this only applies
+      # to HTTP/S and mobile push endpoints.
+      # Default: 3 immediate, 2 pre-backoff at 1s, 10 backoff (1s→20s), 100K post-backoff at 20s
+      # DeliveryPolicy: |
+      #   {
+      #     "http": {
+      #       "defaultHealthyRetryPolicy": {
+      #         "numRetries": 3,
+      #         "numNoDelayRetries": 0,
+      #         "minDelayTarget": 20,
+      #         "maxDelayTarget": 20,
+      #         "numMinDelayRetries": 0,
+      #         "numMaxDelayRetries": 0,
+      #         "backoffFunction": "linear"
+      #       }
+      #     }
+      #   }
+
+      # ── Subscriptions defined inline ──────────────────────────
+      # For SQS subscriptions you MUST also set a QueuePolicy (above).
+      Subscription:
+
+        # SQS subscription — orders worker queue
+        - Protocol: sqs
+          Endpoint: !GetAtt OrdersQueue.Arn
+          # FilterPolicy: this subscription only receives ORDER events.
+          # Messages without a matching eventType attribute are NOT delivered here.
+          # This is server-side filtering — no Lambda cost for skipped messages.
+          FilterPolicy: !Sub |
+            {
+              "eventType": ["ORDER_PLACED", "ORDER_UPDATED", "ORDER_CANCELLED", "ORDER_SHIPPED"]
+            }
+          # FilterPolicyScope:
+          #   MessageAttributes (default) — filter on message attributes
+          #   MessageBody — filter on JSON fields inside the message body
+          FilterPolicyScope: MessageAttributes
+          # RedrivePolicy: move undeliverable messages to the DLQ after exhausting retries
+          RedrivePolicy: !Sub |
+            {
+              "deadLetterTargetArn": "${SubscriptionDLQ.Arn}"
+            }
+
+        # SQS subscription — notifications queue (different filter)
+        - Protocol: sqs
+          Endpoint: !GetAtt NotificationsQueue.Arn
+          FilterPolicy: !Sub |
+            {
+              "category": ["NOTIFICATION"],
+              "eventType": [
+                {"anything-but": ["ORDER_UPDATED"]}
+              ]
+            }
+          FilterPolicyScope: MessageAttributes
+          RedrivePolicy: !Sub |
+            {
+              "deadLetterTargetArn": "${SubscriptionDLQ.Arn}"
+            }
+
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+        - Key: App
+          Value: !Ref AppName
+
+
+  # ============================================================
+  # 5. TOPIC POLICY — controls who can publish to the topic
+  # ============================================================
+  # Without a topic policy, only the topic owner's account can publish.
+  # Add statements here to allow EventBridge, other accounts, or
+  # services like CloudWatch Alarms to publish.
+  # ============================================================
+  EventsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref EventsTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+
+          # ── Allow topic owner account to publish ──────────────
+          - Sid: AllowOwnerPublish
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action:
+              - sns:Publish
+              - sns:Subscribe
+              - sns:ListSubscriptionsByTopic
+              - sns:GetTopicAttributes
+            Resource: !Ref EventsTopic
+
+          # ── Allow EventBridge to publish to this topic ────────
+          # Enables EventBridge rules to fan out events through SNS.
+          - Sid: AllowEventBridgePublish
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref EventsTopic
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/*"
+
+          # ── Allow CloudWatch Alarms to notify via this topic ──
+          - Sid: AllowCloudWatchPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref EventsTopic
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*"
+
+
+  # ============================================================
+  # 6. EMAIL SUBSCRIPTION for ops alerts (optional)
+  # ============================================================
+  # NOTE: Email subscriptions require manual confirmation.
+  # SNS sends a confirmation email — the recipient must click the
+  # link within 3 days or the subscription expires (PendingConfirmation).
+  # ============================================================
+  OpsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasOpsEmail
+    Properties:
+      TopicArn: !Ref EventsTopic
+      Protocol: email
+      Endpoint: !Ref OpsAlertEmail
+      # Email subscriptions do not support filter policies.
+      # Use a dedicated ops-alerts topic (no filter) for email.
+
+
+  # ============================================================
+  # 7. LAMBDA SUBSCRIPTION (optional)
+  # ============================================================
+  # Direct Lambda subscription — SNS invokes the function synchronously.
+  # Retries 2 more times on failure. Use SNS→SQS→Lambda instead
+  # for better retry control, DLQ support, and batch processing.
+  # ============================================================
+  LambdaSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasLambdaSub
+    Properties:
+      TopicArn: !Ref EventsTopic
+      Protocol: lambda
+      Endpoint: !Ref OrdersWorkerLambdaArn
+      FilterPolicy: |
+        {
+          "eventType": ["ORDER_PLACED"]
+        }
+      RedrivePolicy: !Sub |
+        {
+          "deadLetterTargetArn": "${SubscriptionDLQ.Arn}"
+        }
+
+  # Lambda resource policy — allow SNS to invoke the function
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasLambdaSub
+    Properties:
+      FunctionName: !Ref OrdersWorkerLambdaArn
+      Action: lambda:InvokeFunction
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref EventsTopic
+
+
+  # ============================================================
+  # 8. FIFO TOPIC (optional) — ordered + exactly-once delivery
+  # ============================================================
+  # Use FIFO topic when message ORDER matters (e.g. payment status:
+  # AUTHORISED → CAPTURED → REFUNDED must arrive in sequence).
+  # FIFO topics only support FIFO SQS subscriptions.
+  # Throughput: 300 TPS (3000 with batching). Name must end in .fifo
+  # ============================================================
+  FifoEventsTopic:
+    Type: AWS::SNS::Topic
+    Condition: CreateFifoTopic
+    Properties:
+      TopicName: !Sub "${AppName}-${Stage}-payments.fifo"
+      FifoTopic: true
+      # ContentBasedDeduplication: true = SNS deduplicates by SHA-256 of body.
+      # Set false if you supply MessageDeduplicationId per publish call.
+      ContentBasedDeduplication: false
+      KmsMasterKeyId: alias/aws/sns
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+
+
+  # ============================================================
+  # 9. CLOUDWATCH ALARMS
+  # ============================================================
+
+  # ── Alarm: delivery failures to SQS ───────────────────────
+  # NumberOfNotificationsFailed counts messages SNS could not deliver
+  # after all retries. Every failure = a lost message unless you have a DLQ.
+  DeliveryFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-sns-delivery-failures"
+      AlarmDescription: SNS failed to deliver messages to one or more subscribers
+      Namespace: AWS/SNS
+      MetricName: NumberOfNotificationsFailed
+      Dimensions:
+        - Name: TopicName
+          Value: !GetAtt EventsTopic.TopicName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !FindInMap [StageConfig, !Ref Stage, AlarmFailedDeliveryThreshold]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: high filter-out rate ────────────────────────────
+  # NumberOfNotificationsFilteredOut means messages are being published
+  # but no subscription's filter policy matches. Could indicate a
+  # bug in message attributes or a misconfigured filter policy.
+  FilteredOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-sns-filtered-out"
+      AlarmDescription: SNS messages are being filtered out — check filter policies or message attributes
+      Namespace: AWS/SNS
+      MetricName: NumberOfNotificationsFilteredOut
+      Dimensions:
+        - Name: TopicName
+          Value: !GetAtt EventsTopic.TopicName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 100
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: DLQ depth (undeliverable messages) ──────────────
+  DLQDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-sns-dlq-depth"
+      AlarmDescription: SNS subscription DLQ has undeliverable messages
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt SubscriptionDLQ.QueueName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+
+# ==============================================================
+# OUTPUTS
+# ==============================================================
+Outputs:
+
+  EventsTopicArn:
+    Description: Main events SNS topic ARN
+    Value: !Ref EventsTopic
+    Export:
+      Name: !Sub "${AppName}-${Stage}-EventsTopicArn"
+
+  EventsTopicName:
+    Description: Main events SNS topic name
+    Value: !GetAtt EventsTopic.TopicName
+    Export:
+      Name: !Sub "${AppName}-${Stage}-EventsTopicName"
+
+  OrdersQueueUrl:
+    Description: Orders SQS queue URL (subscribed to the events topic)
+    Value: !Ref OrdersQueue
+    Export:
+      Name: !Sub "${AppName}-${Stage}-OrdersQueueUrl"
+
+  OrdersQueueArn:
+    Description: Orders SQS queue ARN
+    Value: !GetAtt OrdersQueue.Arn
+    Export:
+      Name: !Sub "${AppName}-${Stage}-OrdersQueueArn"
+
+  NotificationsQueueUrl:
+    Description: Notifications SQS queue URL
+    Value: !Ref NotificationsQueue
+    Export:
+      Name: !Sub "${AppName}-${Stage}-NotificationsQueueUrl"
+
+  SubscriptionDLQUrl:
+    Description: SNS subscription Dead Letter Queue URL
+    Value: !Ref SubscriptionDLQ
+    Export:
+      Name: !Sub "${AppName}-${Stage}-SnsSubscriptionDLQUrl"
+
+  FifoTopicArn:
+    Description: FIFO payments topic ARN
+    Condition: CreateFifoTopic
+    Value: !Ref FifoEventsTopic
+    Export:
+      Name: !Sub "${AppName}-${Stage}-FifoTopicArn"

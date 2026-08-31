@@ -1,0 +1,668 @@
+# ==============================================================================
+# ci-rollback-pipeline.yml
+# ==============================================================================
+# Standalone GitLab CI rollback pipeline — include this file or trigger it
+# directly when a deployment breaks production and you need to roll back fast.
+#
+# HOW ROLLBACK WORKS (3-tier strategy):
+#
+#   Tier 1 — Serverless Framework rollback (PRIMARY)
+#   ─────────────────────────────────────────────────
+#   serverless rollback --timestamp <previous-ts>
+#   Re-deploys the exact previous CloudFormation stack + Lambda zips from S3.
+#   Fastest and most complete: restores ALL resources (Lambda, IAM, API GW, SQS).
+#   Requires: Serverless Framework deployment artifacts still in S3 (7-day default).
+#
+#   Tier 2 — Lambda alias pointer swap (FALLBACK)
+#   ──────────────────────────────────────────────
+#   aws lambda update-alias --function-version <prev-version>
+#   Points the production alias (e.g. "prod") to the previous published version.
+#   Fast (seconds). Restores Lambda CODE only — does NOT restore infra changes.
+#   Use when: Tier 1 fails, or when only the Lambda code regressed.
+#
+#   Tier 3 — CloudFormation stack rollback (LAST RESORT)
+#   ──────────────────────────────────────────────────────
+#   aws cloudformation cancel-update-stack / continue-update-rollback
+#   CloudFormation rolls back to its last stable state automatically.
+#   Use when: the CloudFormation stack is stuck in UPDATE_FAILED or ROLLBACK_*.
+#
+# WHEN EACH TIER RUNS:
+#   auto-rollback-on-deploy-failure  → Tier 1 (runs when deploy-prod fails)
+#   auto-rollback-on-smoke-failure   → Tier 1 (runs when post-deploy smoke test fails)
+#   rollback-lambda-alias-only       → Tier 2 (manual, instant code-only rollback)
+#   rollback-cloudformation-stack    → Tier 3 (manual, stuck stack recovery)
+#   full-rollback-with-verification  → Tier 1 + health check + Slack + state update
+#
+# HOW TO TRIGGER:
+#   Automatic: included in .gitlab-ci.yml, triggered on_failure
+#   Manual:    GitLab → CI/CD → Run Pipeline → set ROLLBACK_STAGE=prod
+#
+# REQUIRED CI VARIABLES (GitLab → Settings → CI/CD → Variables):
+#   AWS_ACCESS_KEY_ID        IAM deployer key
+#   AWS_SECRET_ACCESS_KEY    IAM deployer secret
+#   AWS_DEFAULT_REGION       e.g. ap-south-1
+#   SLACK_WEBHOOK_URL        (optional) Slack alert channel
+#   DEV_API_URL              https://<id>.execute-api.<region>.amazonaws.com/dev
+#   STAGING_API_URL          https://<id>.execute-api.<region>.amazonaws.com/staging
+#   PROD_API_URL             https://api.myapp.com
+# ==============================================================================
+
+image: node:20-alpine
+
+# ── Stages ────────────────────────────────────────────────────────────────────
+stages:
+  - pre-rollback-check    # validate environment and confirm rollback target
+  - rollback              # execute the rollback
+  - post-rollback-verify  # smoke test and health check after rollback
+  - notify                # alert team regardless of outcome
+
+# ── Variables ─────────────────────────────────────────────────────────────────
+variables:
+  SLS_BINARY: ./node_modules/.bin/serverless
+  SLS_TELEMETRY_DISABLED: "1"
+  SLS_NOTIFICATIONS_MODE: "off"
+  NODE_ENV: production
+  npm_config_cache: ${CI_PROJECT_DIR}/.npm
+
+  # ── Set ROLLBACK_STAGE when triggering manually ──────────────────────────
+  # e.g. GitLab → Run Pipeline → Add variable: ROLLBACK_STAGE = prod
+  ROLLBACK_STAGE: prod
+
+  # State file written by deploy.sh — contains rollback timestamp
+  DEPLOY_STATE_DIR: .deploy-state
+
+# ── Shared cache ─────────────────────────────────────────────────────────────
+.cache: &cache
+  cache:
+    key:
+      files: [package-lock.json]
+      prefix: node-${CI_COMMIT_REF_SLUG}
+    paths: [node_modules/, .npm/]
+    policy: pull
+
+# ── Shared setup ─────────────────────────────────────────────────────────────
+.setup: &setup
+  before_script:
+    # Install system tools (alpine image)
+    - apk add --no-cache curl jq bash aws-cli
+    - node --version && npm --version
+    - npm ci --prefer-offline
+    # Configure AWS credentials
+    - aws configure set aws_access_key_id     ${AWS_ACCESS_KEY_ID}
+    - aws configure set aws_secret_access_key ${AWS_SECRET_ACCESS_KEY}
+    - aws configure set default.region        ${AWS_DEFAULT_REGION}
+    # Print identity to confirm credentials are correct
+    - echo "=== AWS identity ===" && aws sts get-caller-identity
+
+# ── Shared Slack notification ────────────────────────────────────────────────
+.slack: &slack |
+  if [ -n "${SLACK_WEBHOOK_URL:-}" ]; then
+    curl -sf -X POST "${SLACK_WEBHOOK_URL}" \
+      -H "Content-type: application/json" \
+      --data "{
+        \"attachments\": [{
+          \"color\": \"${SLACK_COLOR:-warning}\",
+          \"title\": \"⏪ Rollback — ${CI_PROJECT_NAME}\",
+          \"text\": \"${SLACK_MSG:-Rollback executed}\",
+          \"fields\": [
+            {\"title\":\"Stage\",    \"value\":\"${ROLLBACK_STAGE}\",       \"short\":true},
+            {\"title\":\"Commit\",   \"value\":\"${CI_COMMIT_SHORT_SHA}\",   \"short\":true},
+            {\"title\":\"Triggered\",\"value\":\"${GITLAB_USER_LOGIN:-ci}\",\"short\":true},
+            {\"title\":\"Pipeline\", \"value\":\"${CI_PIPELINE_URL}\",       \"short\":false}
+          ]
+        }]
+      }" || true
+  fi
+
+
+# ==============================================================================
+# STAGE 1 — PRE-ROLLBACK CHECK
+# ==============================================================================
+# Runs before any rollback action.
+# Determines the rollback target timestamp and validates the environment.
+# Exits early if there is nothing to roll back to.
+# ==============================================================================
+
+pre-rollback-check:
+  stage: pre-rollback-check
+  <<: *cache
+  <<: *setup
+  script:
+    - echo "=============================================="
+    - echo "  PRE-ROLLBACK CHECK"
+    - echo "  Stage: ${ROLLBACK_STAGE}"
+    - echo "  Triggered by: ${GITLAB_USER_LOGIN:-ci-auto}"
+    - echo "=============================================="
+
+    # ── 1. Verify AWS is reachable ───────────────────────────────────────────
+    - echo "--- Verifying AWS connectivity ---"
+    - aws sts get-caller-identity > /dev/null
+    - echo "✓ AWS credentials valid"
+
+    # ── 2. Read rollback timestamp from deploy state file ───────────────────
+    # deploy.sh writes .deploy-state/<stage>-last-success.json after each
+    # successful deploy, recording the previous deployment timestamp for rollback.
+    - |
+      STATE_FILE="${DEPLOY_STATE_DIR}/${ROLLBACK_STAGE}-last-success.json"
+      if [ -f "${STATE_FILE}" ]; then
+        echo "--- Found deployment state file: ${STATE_FILE} ---"
+        cat "${STATE_FILE}"
+        ROLLBACK_TS=$(grep -o '"rollbackTimestamp": *"[^"]*"' "${STATE_FILE}" \
+          | cut -d'"' -f4 || echo "")
+        DEPLOYED_AT=$(grep -o '"deployedAt": *"[^"]*"' "${STATE_FILE}" \
+          | cut -d'"' -f4 || echo "unknown")
+        COMMIT_SHA=$(grep -o '"commitSha": *"[^"]*"' "${STATE_FILE}" \
+          | cut -d'"' -f4 || echo "unknown")
+        echo "Last deploy : ${DEPLOYED_AT}"
+        echo "Deploy SHA  : ${COMMIT_SHA}"
+        echo "Rollback TS : ${ROLLBACK_TS:-<not recorded — will auto-detect>}"
+      else
+        echo "--- State file not found — will fetch history from Serverless ---"
+        ROLLBACK_TS=""
+      fi
+
+    # ── 3. If no timestamp from state, fetch from deployment history ─────────
+    - |
+      if [ -z "${ROLLBACK_TS:-}" ]; then
+        echo "--- Fetching deployment history from Serverless Framework ---"
+        ALL_TS=$(${SLS_BINARY} deploy list --stage "${ROLLBACK_STAGE}" 2>/dev/null \
+          | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z' \
+          | sort -r || echo "")
+
+        if [ -z "${ALL_TS}" ]; then
+          echo "ERROR: No deployments found for stage '${ROLLBACK_STAGE}'"
+          echo "Cannot roll back — nothing to restore."
+          exit 1
+        fi
+
+        TS_COUNT=$(echo "${ALL_TS}" | wc -l | tr -d ' ')
+        echo "Found ${TS_COUNT} deployment(s):"
+        echo "${ALL_TS}"
+
+        if [ "${TS_COUNT}" -lt 2 ]; then
+          echo "ERROR: Only 1 deployment found — no previous version to roll back to."
+          exit 1
+        fi
+
+        ROLLBACK_TS=$(echo "${ALL_TS}" | sed -n '2p')
+        echo "Auto-selected rollback target: ${ROLLBACK_TS}"
+      fi
+
+    # ── 4. Write resolved target to file — passed to rollback stage ──────────
+    - mkdir -p "${DEPLOY_STATE_DIR}"
+    - |
+      echo "{
+        \"rollbackStage\":     \"${ROLLBACK_STAGE}\",
+        \"rollbackTimestamp\": \"${ROLLBACK_TS}\",
+        \"checkedAt\":         \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",
+        \"triggeredBy\":       \"${GITLAB_USER_LOGIN:-ci-auto}\",
+        \"pipelineId\":        \"${CI_PIPELINE_ID}\"
+      }" > "${DEPLOY_STATE_DIR}/rollback-target.json"
+    - echo "✓ Rollback target written to ${DEPLOY_STATE_DIR}/rollback-target.json"
+    - cat "${DEPLOY_STATE_DIR}/rollback-target.json"
+
+    # ── 5. Print current CloudFormation stack status ─────────────────────────
+    - |
+      SERVICE=$(grep -m1 '^service:' serverless.yml | awk '{print $2}' | tr -d "'\"")
+      STACK="${SERVICE}-${ROLLBACK_STAGE}"
+      STATUS=$(aws cloudformation describe-stacks \
+        --stack-name "${STACK}" \
+        --query "Stacks[0].StackStatus" \
+        --output text 2>/dev/null || echo "STACK_NOT_FOUND")
+      echo "CloudFormation stack '${STACK}': ${STATUS}"
+
+  artifacts:
+    # Pass the resolved rollback target to subsequent stages
+    paths:
+      - ${DEPLOY_STATE_DIR}/
+    expire_in: 1 hour
+  rules:
+    - when: always    # always run when this pipeline is triggered
+
+
+# ==============================================================================
+# STAGE 2a — ROLLBACK: Tier 1 — Serverless Framework (PRIMARY)
+# ==============================================================================
+# Re-deploys the full previous CloudFormation stack from the S3 artifact.
+# This is the default rollback path — run automatically on deploy/smoke failure.
+# ==============================================================================
+
+rollback-serverless:
+  stage: rollback
+  <<: *cache
+  <<: *setup
+  needs: [pre-rollback-check]
+  script:
+    - echo "=============================================="
+    - echo "  TIER 1 ROLLBACK — Serverless Framework"
+    - echo "  Stage: ${ROLLBACK_STAGE}"
+    - echo "=============================================="
+
+    # Read rollback timestamp from the pre-check artifact
+    - |
+      TARGET_FILE="${DEPLOY_STATE_DIR}/rollback-target.json"
+      if [ ! -f "${TARGET_FILE}" ]; then
+        echo "ERROR: rollback-target.json not found — pre-check did not run?"
+        exit 1
+      fi
+      ROLLBACK_TS=$(grep -o '"rollbackTimestamp": *"[^"]*"' "${TARGET_FILE}" \
+        | cut -d'"' -f4)
+      echo "Rolling back to timestamp: ${ROLLBACK_TS}"
+
+    # Execute the rollback script (handles Tier 1 → 2 → 3 cascading)
+    - chmod +x scripts/rollback.sh
+    - bash scripts/rollback.sh "${ROLLBACK_STAGE}"
+
+    # Write result
+    - |
+      echo "{
+        \"rollbackStage\":     \"${ROLLBACK_STAGE}\",
+        \"rollbackTimestamp\": \"${ROLLBACK_TS}\",
+        \"method\":            \"serverless-framework\",
+        \"status\":            \"success\",
+        \"completedAt\":       \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"
+      }" > "${DEPLOY_STATE_DIR}/rollback-result.json"
+    - echo "✓ Rollback completed"
+
+  artifacts:
+    paths:
+      - ${DEPLOY_STATE_DIR}/
+    expire_in: 7 days
+    when: always    # save artifact even if job fails (for debugging)
+
+  # Run on_failure from deploy or smoke-test jobs — OR manually
+  rules:
+    # Automatic: triggered when deploy-prod fails in the main pipeline
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_failure
+    # Manual trigger: set ROLLBACK_STAGE=prod (or dev / staging) and run pipeline
+    - when: manual
+
+
+# ==============================================================================
+# STAGE 2b — ROLLBACK: Tier 2 — Lambda alias swap only (FAST CODE-ONLY)
+# ==============================================================================
+# Points every function's production alias back to the previous published version.
+# Use when: only the Lambda code regressed and infra is unchanged.
+# Does NOT restore API Gateway, SQS, IAM, or other CloudFormation resources.
+# This job is MANUAL ONLY — it is not triggered automatically.
+# ==============================================================================
+
+rollback-lambda-alias-only:
+  stage: rollback
+  <<: *cache
+  <<: *setup
+  needs: [pre-rollback-check]
+  script:
+    - echo "=============================================="
+    - echo "  TIER 2 ROLLBACK — Lambda Alias Swap"
+    - echo "  Stage: ${ROLLBACK_STAGE}"
+    - echo "=============================================="
+
+    - |
+      SERVICE=$(grep -m1 '^service:' serverless.yml | awk '{print $2}' | tr -d "'\"")
+      ALIAS="${ROLLBACK_STAGE}"
+      FAILURES=0
+
+      echo "Listing Lambda functions for ${SERVICE}-${ROLLBACK_STAGE}..."
+      FUNCTIONS=$(aws lambda list-functions \
+        --query "Functions[?starts_with(FunctionName,'${SERVICE}-${ROLLBACK_STAGE}')].FunctionName" \
+        --output text 2>/dev/null || echo "")
+
+      if [ -z "${FUNCTIONS}" ]; then
+        echo "ERROR: No functions found for '${SERVICE}-${ROLLBACK_STAGE}'"
+        exit 1
+      fi
+
+      for FN in ${FUNCTIONS}; do
+        echo ""
+        echo "--- Processing: ${FN} ---"
+
+        # List all published versions sorted by LastModified descending
+        # We need the second-to-last version (the one before current)
+        VERSIONS=$(aws lambda list-versions-by-function \
+          --function-name "${FN}" \
+          --query "reverse(sort_by(Versions[?Version!='\$LATEST'], &LastModified))[*].Version" \
+          --output text 2>/dev/null || echo "")
+
+        if [ -z "${VERSIONS}" ]; then
+          echo "  WARNING: No published versions found for ${FN} — skipping"
+          FAILURES=$((FAILURES + 1))
+          continue
+        fi
+
+        # Current version = what the alias points to now
+        CURRENT_VERSION=$(aws lambda get-alias \
+          --function-name "${FN}" \
+          --name "${ALIAS}" \
+          --query "FunctionVersion" \
+          --output text 2>/dev/null || echo "")
+
+        # Previous version = first in list that is NOT the current version
+        PREV_VERSION=""
+        for V in ${VERSIONS}; do
+          if [ "${V}" != "${CURRENT_VERSION}" ]; then
+            PREV_VERSION="${V}"
+            break
+          fi
+        done
+
+        if [ -z "${PREV_VERSION}" ]; then
+          echo "  WARNING: Cannot find a previous version for ${FN} (current=${CURRENT_VERSION})"
+          FAILURES=$((FAILURES + 1))
+          continue
+        fi
+
+        echo "  Current alias '${ALIAS}' → version ${CURRENT_VERSION}"
+        echo "  Rolling alias '${ALIAS}' → version ${PREV_VERSION}"
+
+        # Update the alias to point to the previous version
+        aws lambda update-alias \
+          --function-name "${FN}" \
+          --name "${ALIAS}" \
+          --function-version "${PREV_VERSION}" \
+          --description "Rolled back by pipeline ${CI_PIPELINE_ID} at $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          > /dev/null
+
+        # Wait for the update to propagate
+        echo "  Waiting for alias update..."
+        aws lambda wait function-updated --function-name "${FN}" 2>/dev/null || true
+
+        FINAL_VERSION=$(aws lambda get-alias \
+          --function-name "${FN}" \
+          --name "${ALIAS}" \
+          --query "FunctionVersion" \
+          --output text 2>/dev/null || echo "unknown")
+
+        echo "  ✓ ${FN} alias '${ALIAS}' now → version ${FINAL_VERSION}"
+      done
+
+      if [ "${FAILURES}" -gt 0 ]; then
+        echo "ERROR: ${FAILURES} function(s) could not be rolled back"
+        exit 1
+      fi
+
+  rules:
+    - when: manual    # only run when explicitly triggered
+
+
+# ==============================================================================
+# STAGE 2c — ROLLBACK: Tier 3 — CloudFormation stack recovery (LAST RESORT)
+# ==============================================================================
+# Used when the CloudFormation stack is stuck in UPDATE_FAILED,
+# UPDATE_ROLLBACK_FAILED, or similar broken states.
+# CloudFormation automatically reverts all resources to their last stable state.
+# This job is MANUAL ONLY.
+# ==============================================================================
+
+rollback-cloudformation-stack:
+  stage: rollback
+  <<: *cache
+  <<: *setup
+  needs: [pre-rollback-check]
+  script:
+    - echo "=============================================="
+    - echo "  TIER 3 ROLLBACK — CloudFormation Stack"
+    - echo "  Stage: ${ROLLBACK_STAGE}"
+    - echo "=============================================="
+
+    - |
+      SERVICE=$(grep -m1 '^service:' serverless.yml | awk '{print $2}' | tr -d "'\"")
+      STACK="${SERVICE}-${ROLLBACK_STAGE}"
+
+      echo "Checking stack status: ${STACK}"
+      STATUS=$(aws cloudformation describe-stacks \
+        --stack-name "${STACK}" \
+        --query "Stacks[0].StackStatus" \
+        --output text 2>/dev/null || echo "STACK_NOT_FOUND")
+      echo "Current status: ${STATUS}"
+
+      # Print last 10 stack events to understand what went wrong
+      echo ""
+      echo "--- Last 10 stack events ---"
+      aws cloudformation describe-stack-events \
+        --stack-name "${STACK}" \
+        --query "StackEvents[:10].[Timestamp,LogicalResourceId,ResourceStatus,ResourceStatusReason]" \
+        --output table 2>/dev/null || true
+      echo ""
+
+      case "${STATUS}" in
+        UPDATE_ROLLBACK_FAILED)
+          echo "Stack is in UPDATE_ROLLBACK_FAILED — running continue-update-rollback"
+          echo "This resumes a stalled CloudFormation rollback."
+          aws cloudformation continue-update-rollback \
+            --stack-name "${STACK}" \
+            --resources-to-skip "" || true
+          ;;
+
+        UPDATE_IN_PROGRESS|UPDATE_COMPLETE_CLEANUP_IN_PROGRESS)
+          echo "Stack update is in progress — cancelling it to trigger rollback"
+          aws cloudformation cancel-update-stack --stack-name "${STACK}" || true
+          echo "Waiting for stack to reach ROLLBACK state..."
+          sleep 10
+          ;;
+
+        UPDATE_FAILED|CREATE_FAILED)
+          echo "Stack is in ${STATUS} — CloudFormation will auto-rollback"
+          echo "Waiting for stack rollback to complete..."
+          ;;
+
+        UPDATE_ROLLBACK_IN_PROGRESS|UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS)
+          echo "Stack is already rolling back (${STATUS}) — waiting for completion..."
+          ;;
+
+        UPDATE_ROLLBACK_COMPLETE|CREATE_COMPLETE|UPDATE_COMPLETE)
+          echo "Stack is in stable state (${STATUS}) — no CloudFormation action needed"
+          echo "Use Tier 1 (serverless rollback) for application-level rollback"
+          exit 0
+          ;;
+
+        STACK_NOT_FOUND)
+          echo "ERROR: Stack '${STACK}' not found"
+          exit 1
+          ;;
+
+        *)
+          echo "WARNING: Unhandled stack status '${STATUS}'"
+          echo "Review the stack events above and take manual action"
+          exit 1
+          ;;
+      esac
+
+      # Wait for the stack to reach a stable terminal state
+      echo ""
+      echo "Waiting for stack to stabilise (timeout: 10 min)..."
+      WAITED=0
+      MAX_WAIT=600   # 10 minutes
+      while [ ${WAITED} -lt ${MAX_WAIT} ]; do
+        STATUS=$(aws cloudformation describe-stacks \
+          --stack-name "${STACK}" \
+          --query "Stacks[0].StackStatus" \
+          --output text 2>/dev/null || echo "UNKNOWN")
+
+        echo "  ${WAITED}s: ${STATUS}"
+
+        case "${STATUS}" in
+          UPDATE_ROLLBACK_COMPLETE|UPDATE_COMPLETE|CREATE_COMPLETE)
+            echo "✓ Stack stabilised: ${STATUS}"
+            break
+            ;;
+          UPDATE_ROLLBACK_FAILED|DELETE_FAILED)
+            echo "ERROR: Stack reached terminal failure state: ${STATUS}"
+            echo "Manual intervention required in the AWS Console"
+            exit 1
+            ;;
+        esac
+
+        sleep 15
+        WAITED=$((WAITED + 15))
+      done
+
+      if [ ${WAITED} -ge ${MAX_WAIT} ]; then
+        echo "WARNING: Timed out waiting for stack to stabilise"
+        echo "Check the CloudFormation console for current status"
+        exit 1
+      fi
+
+  rules:
+    - when: manual
+
+
+# ==============================================================================
+# STAGE 3 — POST-ROLLBACK VERIFICATION
+# ==============================================================================
+# Runs after rollback completes. Verifies the service is healthy again
+# by running health check and smoke tests against the rolled-back deployment.
+# ==============================================================================
+
+post-rollback-healthcheck:
+  stage: post-rollback-verify
+  <<: *cache
+  <<: *setup
+  needs: [rollback-serverless]
+  script:
+    - echo "=============================================="
+    - echo "  POST-ROLLBACK HEALTH CHECK"
+    - echo "  Stage: ${ROLLBACK_STAGE}"
+    - echo "=============================================="
+
+    # Check CloudFormation stack is stable
+    - |
+      SERVICE=$(grep -m1 '^service:' serverless.yml | awk '{print $2}' | tr -d "'\"")
+      STACK="${SERVICE}-${ROLLBACK_STAGE}"
+      STATUS=$(aws cloudformation describe-stacks \
+        --stack-name "${STACK}" \
+        --query "Stacks[0].StackStatus" \
+        --output text 2>/dev/null || echo "UNKNOWN")
+      echo "CloudFormation stack '${STACK}': ${STATUS}"
+      case "${STATUS}" in
+        UPDATE_COMPLETE|UPDATE_ROLLBACK_COMPLETE|CREATE_COMPLETE)
+          echo "✓ Stack is stable"
+          ;;
+        *)
+          echo "ERROR: Stack is not in a stable state after rollback: ${STATUS}"
+          exit 1
+          ;;
+      esac
+
+    # Verify all Lambda functions are Active
+    - |
+      FUNCTIONS=$(aws lambda list-functions \
+        --query "Functions[?starts_with(FunctionName,'${SERVICE}-${ROLLBACK_STAGE}')].FunctionName" \
+        --output text 2>/dev/null || echo "")
+      if [ -n "${FUNCTIONS}" ]; then
+        echo ""
+        echo "Checking Lambda function states:"
+        ALL_HEALTHY=true
+        for FN in ${FUNCTIONS}; do
+          STATE=$(aws lambda get-function \
+            --function-name "${FN}" \
+            --query "Configuration.State" \
+            --output text 2>/dev/null || echo "Unknown")
+          LAST_UPDATE=$(aws lambda get-function \
+            --function-name "${FN}" \
+            --query "Configuration.LastUpdateStatus" \
+            --output text 2>/dev/null || echo "Unknown")
+          if [ "${STATE}" = "Active" ]; then
+            echo "  ✓ ${FN} → ${STATE} (${LAST_UPDATE})"
+          else
+            echo "  ✗ ${FN} → ${STATE} (${LAST_UPDATE}) — NOT HEALTHY"
+            ALL_HEALTHY=false
+          fi
+        done
+        if [ "${ALL_HEALTHY}" = false ]; then
+          echo "ERROR: One or more functions are unhealthy after rollback"
+          exit 1
+        fi
+      fi
+
+    # Check CloudWatch for errors in the last 5 minutes post-rollback
+    - |
+      echo ""
+      echo "Checking CloudWatch error metrics (last 5 min)..."
+      NOW=$(date -u +%s)
+      FIVE_MIN_AGO=$((NOW - 300))
+      CW_START=$(date -u -d "@${FIVE_MIN_AGO}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
+        || date -u -r "${FIVE_MIN_AGO}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "")
+      if [ -n "${CW_START}" ] && [ -n "${FUNCTIONS}" ]; then
+        for FN in ${FUNCTIONS}; do
+          ERRORS=$(aws cloudwatch get-metric-statistics \
+            --namespace AWS/Lambda \
+            --metric-name Errors \
+            --dimensions "Name=FunctionName,Value=${FN}" \
+            --start-time "${CW_START}" \
+            --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --period 300 --statistics Sum \
+            --query "Datapoints[0].Sum" \
+            --output text 2>/dev/null || echo "0")
+          ERRORS="${ERRORS:-0}"; ERRORS="${ERRORS//None/0}"
+          echo "  ${FN}: ${ERRORS} error(s) in last 5 min"
+        done
+      fi
+
+    - chmod +x scripts/healthcheck.sh
+    - bash scripts/healthcheck.sh "${ROLLBACK_STAGE}"
+
+    - echo ""
+    - echo "✓ Post-rollback health check PASSED"
+
+  rules:
+    - when: always    # run even when rollback had warnings
+
+
+post-rollback-smoke-test:
+  stage: post-rollback-verify
+  needs: [rollback-serverless]
+  before_script:
+    - apk add --no-cache curl jq bash
+  script:
+    - echo "=============================================="
+    - echo "  POST-ROLLBACK SMOKE TEST"
+    - echo "  Stage: ${ROLLBACK_STAGE}"
+    - echo "=============================================="
+    - chmod +x scripts/smoke-test.sh
+    - bash scripts/smoke-test.sh "${ROLLBACK_STAGE}"
+    - echo "✓ Smoke tests passed on rolled-back deployment"
+  variables:
+    # Map stage → URL variable
+    DEV_API_URL:     ${DEV_API_URL}
+    STAGING_API_URL: ${STAGING_API_URL}
+    PROD_API_URL:    ${PROD_API_URL}
+  rules:
+    - when: always
+  allow_failure: true   # smoke test failure after rollback is a warning, not a blocker
+
+
+# ==============================================================================
+# STAGE 4 — NOTIFY
+# ==============================================================================
+# Always runs — sends a Slack alert with rollback result regardless of outcome.
+# ==============================================================================
+
+notify-rollback-success:
+  stage: notify
+  needs: [post-rollback-healthcheck]
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - |
+      SLACK_COLOR="good"
+      SLACK_MSG="✅ *Rollback SUCCEEDED* on \`${ROLLBACK_STAGE}\` | Pipeline ${CI_PIPELINE_ID} | By ${GITLAB_USER_LOGIN:-ci}"
+    - *slack
+  rules:
+    - when: on_success
+
+notify-rollback-failure:
+  stage: notify
+  needs: [post-rollback-healthcheck]
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - |
+      SLACK_COLOR="danger"
+      SLACK_MSG="🔥 *Rollback FAILED or health check failed* on \`${ROLLBACK_STAGE}\` | Manual intervention required | Pipeline ${CI_PIPELINE_ID}"
+    - *slack
+  rules:
+    - when: on_failure

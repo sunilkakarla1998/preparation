@@ -2,7 +2,7 @@
 /nestjs_practice/node_modules/
 /nestjs/node_modules/
 /serverless/node_modules/
-/typescript/node_modules/
+# /typescript/node_modules/
 /layers/nodejs/node_modules/
 *.dmg
 .terraform/

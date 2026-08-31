@@ -1,0 +1,147 @@
+# =============================================================
+# Simple GitLab CI — Deploy Lambda + Rollback on Failure
+# =============================================================
+# Copy this file to your project root and rename it .gitlab-ci.yml
+#
+# REQUIRED VARIABLES  (GitLab → Settings → CI/CD → Variables)
+#   AWS_ACCESS_KEY_ID
+#   AWS_SECRET_ACCESS_KEY
+#   AWS_DEFAULT_REGION   (e.g. ap-south-2)
+# =============================================================
+
+image: node:20-alpine
+
+stages:
+  - deploy
+  - rollback
+
+# ── Shared setup reused by both jobs ──────────────────────────
+.setup: &setup
+  before_script:
+    - apk add --no-cache bash aws-cli      # install tools on alpine
+    - npm ci                               # install node_modules
+    - aws configure set aws_access_key_id     $AWS_ACCESS_KEY_ID
+    - aws configure set aws_secret_access_key $AWS_SECRET_ACCESS_KEY
+    - aws configure set default.region        $AWS_DEFAULT_REGION
+
+
+# =============================================================
+# JOB 1 — DEPLOY
+# =============================================================
+# What happens here (in order):
+#   1. Save the PREVIOUS deployment timestamp  ← rollback anchor
+#   2. Run serverless deploy
+#   3. If deploy fails → GitLab auto-triggers the rollback job
+# =============================================================
+deploy:
+  stage: deploy
+  <<: *setup
+  script:
+
+    # ── Step 1: save the timestamp of the CURRENT live deployment ───
+    # We capture this BEFORE deploying so we always have a safe
+    # "go back to" point even if the new deploy partially succeeds.
+    - |
+      echo "--- Saving rollback anchor ---"
+
+      # Ask Serverless for the list of previous deployments.
+      # Output looks like:  Timestamp: 2024-01-15T10:30:00.000Z
+      PREV_TIMESTAMP=$(npx serverless deploy list --stage dev 2>/dev/null \
+        | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z' \
+        | sort --reverse \
+        | head -1 \
+        || echo "")
+
+      echo "Previous deployment timestamp: ${PREV_TIMESTAMP:-none}"
+
+      # Write it to a file — the rollback job reads this file
+      mkdir -p .state
+      echo "$PREV_TIMESTAMP" > .state/rollback-timestamp.txt
+
+    # ── Step 2: deploy ───────────────────────────────────────────────
+    - |
+      echo "--- Deploying ---"
+      npx serverless deploy --stage dev
+
+  artifacts:
+    # Pass the .state folder to the rollback job
+    paths:
+      - .state/
+    expire_in: 1 hour
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+
+# =============================================================
+# JOB 2 — ROLLBACK
+# =============================================================
+# `when: on_failure` is the ONLY thing that makes this automatic.
+# GitLab runs this job ONLY when the deploy job above fails.
+# It is never run on a successful deploy.
+#
+# What happens here:
+#   1. Read the timestamp saved before the failed deploy
+#   2. Run serverless rollback --timestamp <that timestamp>
+#      → Serverless re-deploys the previous CloudFormation stack
+#        and the previous Lambda zip from S3
+#   3. Confirm the Lambda function is Active again
+# =============================================================
+rollback:
+  stage: rollback
+  <<: *setup
+  script:
+
+    # ── Step 1: read the rollback timestamp ─────────────────────────
+    - |
+      echo "--- Reading rollback target ---"
+      ROLLBACK_TIMESTAMP=$(cat .state/rollback-timestamp.txt 2>/dev/null || echo "")
+      echo "Rolling back to: ${ROLLBACK_TIMESTAMP:-<not found>}"
+
+      if [ -z "$ROLLBACK_TIMESTAMP" ]; then
+        echo "ERROR: No previous deployment found — nothing to roll back to."
+        echo "This is likely the very first deploy. Fix the code and re-deploy."
+        exit 1
+      fi
+
+    # ── Step 2: roll back ────────────────────────────────────────────
+    - |
+      echo "--- Running rollback ---"
+      npx serverless rollback \
+        --stage dev \
+        --timestamp "$ROLLBACK_TIMESTAMP"
+
+      echo "Rollback command finished."
+
+    # ── Step 3: confirm Lambda is healthy ────────────────────────────
+    - |
+      echo "--- Checking Lambda state ---"
+      sleep 5   # give Lambda a moment to finish updating
+
+      # Function name pattern: <service>-<stage>-<functionName>
+      # Matches the naming from serverless.yml
+      FUNCTION_NAME="service-name-dev-lambda-name"
+
+      STATE=$(aws lambda get-function \
+        --function-name "$FUNCTION_NAME" \
+        --query "Configuration.State" \
+        --output text 2>/dev/null || echo "NotFound")
+
+      echo "Lambda state: $STATE"
+
+      if [ "$STATE" = "Active" ]; then
+        echo "✓ Rollback successful — Lambda is Active"
+      else
+        echo "✗ Lambda is not Active after rollback (state=$STATE)"
+        echo "  Check the AWS console for more details."
+        exit 1
+      fi
+
+  needs:
+    - job: deploy     # reads the .state/ artifact written by the deploy job
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_failure  # ← THIS IS THE KEY LINE
+                        #   GitLab only runs this job when the deploy job fails
+                        #   On a successful deploy this job is skipped entirely

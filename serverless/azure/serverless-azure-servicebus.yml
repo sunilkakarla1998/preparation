@@ -1,0 +1,422 @@
+# ==============================================================
+# serverless-azure-servicebus.yml — Azure Service Bus Reference
+# ==============================================================
+# Azure Service Bus — fully managed enterprise message broker.
+#
+# CONCEPTS:
+#   Namespace   — the top-level container; has a unique FQDN
+#                 (myapp.servicebus.windows.net)
+#   Queue       — point-to-point messaging (one producer → one consumer)
+#                 equivalent to AWS SQS
+#   Topic       — publish/subscribe messaging (one producer → many subscribers)
+#                 equivalent to AWS SNS → SQS fan-out
+#   Subscription — named filter on a topic; each gets its own copy of the message
+#   Dead-letter  — sub-queue that holds messages exceeding retries or TTL
+#                  accessible at: <queue-or-sub>/$DeadLetterQueue
+#   Sessions     — guarantees FIFO ordering per session ID (like SQS FIFO per group)
+#
+# TIERS:
+#   Basic   — queues only, max 256 KB/msg, no topics, no sessions
+#   Standard — queues + topics, max 256 KB/msg, variable pricing
+#   Premium  — enterprise SLA, max 100 MB/msg, VNet, geo-disaster recovery,
+#              dedicated capacity units (MUs), required for sessions at scale
+#
+# PLUGIN REQUIRED:
+#   serverless-azure-functions  (npm install --save-dev serverless-azure-functions)
+#
+# Deploy:  serverless deploy --config azure/serverless-azure-servicebus.yml --stage dev
+# ==============================================================
+
+service: myapp-servicebus
+
+plugins:
+  - serverless-azure-functions
+
+# ----------------------------------------------------------
+# PROVIDER
+# ----------------------------------------------------------
+provider:
+  name: azure
+  region: eastus
+  stage: ${opt:stage, 'dev'}
+  runtime: nodejs18
+  os: linux
+  type: consumption
+  resourceGroup: myapp-${self:provider.stage}-rg
+
+  storageAccount:
+    name: myapp${self:provider.stage}sa
+    kind: StorageV2
+    sku:
+      name: Standard_LRS
+    allowBlobPublicAccess: false
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: TLS1_2
+
+  appInsights:
+    name: myapp-${self:provider.stage}-insights
+
+  environment:
+    STAGE: ${self:provider.stage}
+    # Primary Service Bus connection string — stored in Key Vault in production.
+    # Format: Endpoint=sb://<namespace>.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=...
+    SERVICEBUS_CONNECTION: ${env:SERVICEBUS_CONNECTION, ''}
+    # Separate send-only / listen-only SAS policies for least-privilege
+    SERVICEBUS_SEND_CONNECTION: ${env:SERVICEBUS_SEND_CONNECTION, ''}
+    SERVICEBUS_LISTEN_CONNECTION: ${env:SERVICEBUS_LISTEN_CONNECTION, ''}
+
+# ----------------------------------------------------------
+# FUNCTIONS
+# ----------------------------------------------------------
+functions:
+
+  # ── Queue Consumer ────────────────────────────────────────
+  # Triggered whenever a message lands in the queue.
+  # Equivalent to AWS SQS + Lambda consumer.
+  processOrdersQueue:
+    handler: src/handlers/orders-queue.process
+    description: Process messages from the orders Service Bus queue
+    timeout: 300
+    events:
+      - serviceBus:
+          queueName: orders-queue-${self:provider.stage}
+          connection: SERVICEBUS_LISTEN_CONNECTION
+
+          # isSessionsEnabled — requires sessions enabled on the queue resource below
+          # When true, each Lambda invocation handles one session (ordered FIFO group).
+          isSessionsEnabled: false
+
+          # cardinality: one (default) = single message per invocation
+          #              many          = batch of messages (array) per invocation
+          # cardinality: many
+
+          # autoComplete: true (default) = SDK acks the message after function returns
+          #               false          = you must call context.bindings.myMessage.complete()
+          autoComplete: true
+
+  # ── Topic Subscription Consumer: Orders ─────────────────
+  processOrdersSubscription:
+    handler: src/handlers/orders-topic.process
+    description: Process order events from the events topic
+    timeout: 300
+    events:
+      - serviceBus:
+          topicName: events-topic-${self:provider.stage}
+          subscriptionName: orders-sub
+          connection: SERVICEBUS_LISTEN_CONNECTION
+          isSessionsEnabled: false
+
+  # ── Topic Subscription Consumer: Notifications ───────────
+  processNotificationsSubscription:
+    handler: src/handlers/notifications-topic.process
+    description: Send notifications triggered by the events topic
+    timeout: 60
+    events:
+      - serviceBus:
+          topicName: events-topic-${self:provider.stage}
+          subscriptionName: notifications-sub
+          connection: SERVICEBUS_LISTEN_CONNECTION
+          isSessionsEnabled: false
+
+  # ── Dead-Letter Queue Processor ───────────────────────────
+  # Reads messages from the dead-letter sub-queue of the orders queue.
+  # Trigger manually or via a timer to inspect/re-process failed messages.
+  processDLQ:
+    handler: src/handlers/dlq.process
+    description: Process dead-lettered messages from orders queue
+    timeout: 120
+    events:
+      - timer:
+          schedule: "0 */15 * * * *"     # every 15 minutes check the DLQ
+
+  # ── Message Producer ──────────────────────────────────────
+  # HTTP endpoint that sends a message to the Service Bus queue.
+  publishOrderEvent:
+    handler: src/handlers/publisher.send
+    description: Publishes an order event to Service Bus
+    events:
+      - http:
+          path: api/orders/publish
+          methods: [POST]
+          authLevel: function
+
+# ----------------------------------------------------------
+# ARM RESOURCES
+# ----------------------------------------------------------
+# Azure Service Bus is provisioned via ARM (Azure Resource Manager) templates.
+# The serverless-azure-functions plugin deploys these as part of the stack.
+resources:
+  Resources:
+
+    # ================================================================
+    #  SERVICE BUS NAMESPACE
+    # ================================================================
+    # The namespace is the unique FQDN container for all queues/topics.
+    ServiceBusNamespace:
+      type: Microsoft.ServiceBus/namespaces
+      apiVersion: "2022-10-01-preview"
+      location: "[resourceGroup().location]"
+      sku:
+        name: Standard                    # Basic | Standard | Premium
+        tier: Standard
+        # capacity: 1                     # Premium only: 1 | 2 | 4 | 8 | 16 Messaging Units
+      properties:
+        minimumTlsVersion: "1.2"
+        publicNetworkAccess: Enabled
+        # Premium VNet integration:
+        # privateEndpointConnections: [...]
+        # zoneRedundant: true             # Premium only
+      tags:
+        Environment: ${self:provider.stage}
+        Project: ${self:service}
+
+    # ================================================================
+    #  QUEUE — Orders (point-to-point)
+    # ================================================================
+    OrdersQueue:
+      type: Microsoft.ServiceBus/namespaces/queues
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('namespaceName'), '/orders-queue-${self:provider.stage}')]"
+      dependsOn:
+        - ServiceBusNamespace
+      properties:
+        # ── Message lifecycle ──────────────────────────────────────
+        # defaultMessageTimeToLive: ISO 8601 duration
+        # P14D = 14 days (max for Standard; PT1M minimum)
+        defaultMessageTimeToLive: P14D
+
+        # lockDuration: how long the message is locked to one consumer (max PT5M)
+        # During this window the consumer must complete/abandon/dead-letter.
+        # Equivalent to SQS VisibilityTimeout.
+        lockDuration: PT5M
+
+        # ── Delivery ──────────────────────────────────────────────
+        # maxDeliveryCount: attempts before message moves to dead-letter queue
+        # Equivalent to SQS maxReceiveCount
+        maxDeliveryCount: 10
+
+        # ── Size ──────────────────────────────────────────────────
+        # Standard: max 256 KB | Premium: max 100 MB
+        maxMessageSizeInKilobytes: 256    # 256 | 1024 | 102400 (Premium)
+        # maxSizeInMegabytes: 1024        # queue storage quota (1024–81920 MB)
+
+        # ── Features ──────────────────────────────────────────────
+        # requiresDuplicateDetection: rejects duplicate messages within a window
+        requiresDuplicateDetection: false
+        duplicateDetectionHistoryTimeWindow: PT10M
+
+        # requiresSession: enables FIFO ordering per session ID
+        # Functions must set isSessionsEnabled: true when this is true
+        requiresSession: false
+
+        # deadLetteringOnMessageExpiration: auto-dead-letter TTL-expired messages
+        deadLetteringOnMessageExpiration: true
+
+        # enableBatchedOperations: improves throughput (default true)
+        enableBatchedOperations: true
+
+        # enablePartitioning: distributes queue across multiple message brokers
+        # Cannot be changed after creation. Standard tier only.
+        enablePartitioning: false         # true increases availability + throughput
+
+        # autoDeleteOnIdle: delete queue if idle for this duration (P10675199DT2H48M5.4775807S = never)
+        autoDeleteOnIdle: P10675199DT2H48M5.4775807S
+
+    # ================================================================
+    #  QUEUE — Dead-Letter Monitoring Queue (optional companion)
+    # ================================================================
+    # Note: The dead-letter queue ($DeadLetterQueue) is AUTOMATICALLY
+    # created by Service Bus on every queue/subscription. You do NOT
+    # need to create it. This is an OPTIONAL separate monitoring queue
+    # for forwarded DLQ copies.
+    #
+    # To access the DLQ of orders-queue programmatically:
+    #   QueueClient("<connection>", "orders-queue/$DeadLetterQueue")
+
+    # ================================================================
+    #  TOPIC — Events (publish/subscribe)
+    # ================================================================
+    EventsTopic:
+      type: Microsoft.ServiceBus/namespaces/topics
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('namespaceName'), '/events-topic-${self:provider.stage}')]"
+      dependsOn:
+        - ServiceBusNamespace
+      properties:
+        defaultMessageTimeToLive: P14D
+        maxMessageSizeInKilobytes: 256
+        requiresDuplicateDetection: false
+        duplicateDetectionHistoryTimeWindow: PT10M
+        enableBatchedOperations: true
+        enablePartitioning: false
+        supportOrdering: false            # true = single-partition ordered topic (lower throughput)
+        # maxSizeInMegabytes: 1024
+
+    # ================================================================
+    #  TOPIC SUBSCRIPTION — Orders
+    # ================================================================
+    OrdersSubscription:
+      type: Microsoft.ServiceBus/namespaces/topics/subscriptions
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('namespaceName'), '/events-topic-${self:provider.stage}/orders-sub')]"
+      dependsOn:
+        - EventsTopic
+      properties:
+        lockDuration: PT5M
+        maxDeliveryCount: 10
+        defaultMessageTimeToLive: P14D
+        deadLetteringOnMessageExpiration: true
+        deadLetteringOnFilterEvaluationExceptions: true
+
+        # requiresSession: set to true for ordered processing per session
+        requiresSession: false
+
+        # autoDeleteOnIdle: subscription is deleted if no activity for this duration
+        autoDeleteOnIdle: P10675199DT2H48M5.4775807S
+
+        enableBatchedOperations: true
+
+        # ── Forward to queue (optional) ──────────────────────────
+        # Auto-forwards messages to a queue after subscription filtering.
+        # forwardTo: orders-queue-${self:provider.stage}
+        # forwardDeadLetteredMessagesTo: orders-dlq-${self:provider.stage}
+
+    # ================================================================
+    #  TOPIC SUBSCRIPTION — Notifications
+    # ================================================================
+    NotificationsSubscription:
+      type: Microsoft.ServiceBus/namespaces/topics/subscriptions
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('namespaceName'), '/events-topic-${self:provider.stage}/notifications-sub')]"
+      dependsOn:
+        - EventsTopic
+      properties:
+        lockDuration: PT2M
+        maxDeliveryCount: 5
+        defaultMessageTimeToLive: P1D     # notifications expire after 1 day
+        deadLetteringOnMessageExpiration: true
+        enableBatchedOperations: true
+        requiresSession: false
+
+    # ================================================================
+    #  SUBSCRIPTION FILTER RULES
+    # ================================================================
+    # By default each subscription gets a TrueFilter (receives all messages).
+    # Add SQL or correlation filters to route selectively.
+    #
+    # SQL filter example — only ORDER_PLACED events to orders-sub:
+    OrdersSubscriptionFilter:
+      type: Microsoft.ServiceBus/namespaces/topics/subscriptions/rules
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('namespaceName'), '/events-topic-${self:provider.stage}/orders-sub/order-filter')]"
+      dependsOn:
+        - OrdersSubscription
+      properties:
+        filterType: SqlFilter            # SqlFilter | CorrelationFilter
+        sqlFilter:
+          sqlExpression: "eventType IN ('ORDER_PLACED', 'ORDER_UPDATED', 'ORDER_CANCELLED')"
+          # compatibilityLevel: 20       # 20 = current version
+
+    # Correlation filter (cheaper, uses indexed properties — preferred for high throughput):
+    NotificationsSubscriptionFilter:
+      type: Microsoft.ServiceBus/namespaces/topics/subscriptions/rules
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('namespaceName'), '/events-topic-${self:provider.stage}/notifications-sub/notif-filter')]"
+      dependsOn:
+        - NotificationsSubscription
+      properties:
+        filterType: CorrelationFilter
+        correlationFilter:
+          # Match messages where the user-defined property "category" = "NOTIFICATION"
+          properties:
+            category: NOTIFICATION
+
+    # ================================================================
+    #  SHARED ACCESS POLICIES (SAS)
+    # ================================================================
+    # Least-privilege: separate send/listen keys per resource.
+    # Do NOT share the RootManageSharedAccessKey with applications.
+    #
+    # Namespace-level send policy (for producers)
+    NamespaceSendPolicy:
+      type: Microsoft.ServiceBus/namespaces/AuthorizationRules
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('namespaceName'), '/send-policy')]"
+      dependsOn:
+        - ServiceBusNamespace
+      properties:
+        rights:
+          - Send
+
+    # Namespace-level listen policy (for consumers / Functions)
+    NamespaceListenPolicy:
+      type: Microsoft.ServiceBus/namespaces/AuthorizationRules
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('namespaceName'), '/listen-policy')]"
+      dependsOn:
+        - ServiceBusNamespace
+      properties:
+        rights:
+          - Listen
+
+    # ================================================================
+    #  METRIC ALERTS — DLQ depth alarm
+    # ================================================================
+    # Alert when dead-letter messages accumulate on the orders queue.
+    DLQAlertOrdersQueue:
+      type: Microsoft.Insights/metricAlerts
+      apiVersion: "2018-03-01"
+      location: global
+      dependsOn:
+        - OrdersQueue
+      properties:
+        description: Orders queue DLQ message count is above threshold
+        severity: 2                       # 0=Critical, 1=Error, 2=Warning, 3=Informational, 4=Verbose
+        enabled: true
+        scopes:
+          - "[resourceId('Microsoft.ServiceBus/namespaces', variables('namespaceName'))]"
+        evaluationFrequency: PT5M
+        windowSize: PT5M
+        criteria:
+          odataType: Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria
+          allOf:
+            - name: DLQDepth
+              metricName: DeadletteredMessages
+              metricNamespace: Microsoft.ServiceBus/namespaces
+              operator: GreaterThanOrEqual
+              threshold: 1
+              timeAggregation: Maximum
+              dimensions:
+                - name: EntityName
+                  operator: Include
+                  values:
+                    - orders-queue-${self:provider.stage}
+        # actions:
+        #   - actionGroupId: /subscriptions/.../actionGroups/ops-alerts
+
+  # ── ARM template variables (referenced above) ─────────────
+  variables:
+    namespaceName: myapp-${self:provider.stage}-sb
+
+# ----------------------------------------------------------
+# NOTES
+# ----------------------------------------------------------
+# Connection string format:
+#   Endpoint=sb://<namespace>.servicebus.windows.net/;SharedAccessKeyName=<policy>;SharedAccessKey=<key>
+#
+# Managed Identity (recommended for production):
+#   Assign "Azure Service Bus Data Receiver" role to the Function App identity for listen.
+#   Assign "Azure Service Bus Data Sender" role for send.
+#   Then use fully-qualified namespace (no connection string):
+#     fullyQualifiedNamespace: myapp-prod-sb.servicebus.windows.net
+#
+# Accessing the Dead-Letter Queue in code (Node.js):
+#   const receiver = sbClient.createReceiver("orders-queue", {
+#     subQueueType: "deadLetter"
+#   });
+#
+# Message sessions (FIFO per sessionId):
+#   1. Enable requiresSession: true on the queue/subscription.
+#   2. Set isSessionsEnabled: true on the Function trigger.
+#   3. Send messages with sessionId property set.
+#   4. Each Function invocation processes all messages for one session atomically.

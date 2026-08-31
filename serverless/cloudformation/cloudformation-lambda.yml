@@ -1,0 +1,989 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CloudFormation template — AWS Lambda: complete production reference.
+  Covers a single Lambda function with all associated resources:
+  execution role, log group, SQS trigger + DLQ, HTTP API Gateway,
+  EventBridge schedule, aliases, provisioned concurrency, and alarms.
+
+# ==============================================================
+# DEPLOY
+#   aws cloudformation deploy \
+#     --template-file cloudformation-lambda.yml \
+#     --stack-name myapp-lambda-dev \
+#     --parameter-overrides Stage=dev AppName=myapp \
+#     --capabilities CAPABILITY_NAMED_IAM \
+#     --region ap-south-1
+#
+# UPDATE (re-run the same command — CloudFormation diffs and patches)
+#
+# DELETE
+#   aws cloudformation delete-stack \
+#     --stack-name myapp-lambda-dev \
+#     --region ap-south-1
+#
+# VIEW EVENTS (track progress)
+#   aws cloudformation describe-stack-events \
+#     --stack-name myapp-lambda-dev \
+#     --region ap-south-1
+# ==============================================================
+
+
+# ==============================================================
+# PARAMETERS — values supplied at deploy time
+# ==============================================================
+# Override any parameter:
+#   --parameter-overrides Stage=prod MemorySize=1024
+# ==============================================================
+Parameters:
+
+  # ── Deployment context ──────────────────────────────────────
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment stage — controls resource naming and config
+
+  AppName:
+    Type: String
+    Default: myapp
+    Description: Application name used as a prefix for all resource names
+
+  # ── Lambda configuration ────────────────────────────────────
+  Runtime:
+    Type: String
+    Default: nodejs20.x
+    AllowedValues:
+      - nodejs20.x
+      - nodejs18.x
+      - python3.12
+      - python3.11
+      - java21
+      - dotnet8
+    Description: Lambda runtime
+
+  MemorySize:
+    Type: Number
+    Default: 512
+    MinValue: 128
+    MaxValue: 10240
+    Description: Memory in MB — Lambda allocates CPU proportional to memory
+
+  Timeout:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 900
+    Description: >
+      Function timeout in seconds.
+      API Gateway max = 29s. Async invocations max = 900s.
+
+  Architecture:
+    Type: String
+    Default: arm64
+    AllowedValues: [x86_64, arm64]
+    Description: >
+      arm64 (Graviton2) is ~20% cheaper and faster than x86_64 for most workloads.
+      Use x86_64 only if your dependencies have no arm64 build.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+    Description: CloudWatch Logs retention period in days
+
+  # ── Feature flags ────────────────────────────────────────────
+  EnableProvisionedConcurrency:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Pre-warm instances to eliminate cold starts.
+      Billed per-second even when idle — enable for production APIs only.
+
+  ProvisionedConcurrencyCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: Number of pre-warmed instances (only used when EnableProvisionedConcurrency=true)
+
+  EnableXRayTracing:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Enable AWS X-Ray distributed tracing
+
+  # ── Deployment artifact ─────────────────────────────────────
+  ArtifactBucket:
+    Type: String
+    Default: ""
+    Description: >
+      S3 bucket containing the Lambda deployment zip.
+      Leave empty to use the inline ZipFile placeholder code.
+
+  ArtifactKey:
+    Type: String
+    Default: ""
+    Description: S3 key of the Lambda deployment zip (e.g. builds/myapp-v1.2.0.zip)
+
+
+# ==============================================================
+# CONDITIONS — toggle resources based on parameter values
+# ==============================================================
+Conditions:
+
+  # True when Stage = prod — used to enable production-only features
+  IsProd: !Equals [!Ref Stage, prod]
+
+  # True when the caller wants pre-warmed instances
+  UseProvisionedConcurrency: !Equals [!Ref EnableProvisionedConcurrency, "true"]
+
+  # True when X-Ray tracing should be active
+  UseXRay: !Equals [!Ref EnableXRayTracing, "true"]
+
+  # True when a real deployment artifact is provided (vs placeholder code)
+  UseS3Artifact: !Not [!Equals [!Ref ArtifactBucket, ""]]
+
+
+# ==============================================================
+# MAPPINGS — static lookup tables per stage / region
+# ==============================================================
+Mappings:
+
+  # Per-stage configuration overrides
+  StageConfig:
+    dev:
+      LogLevel: DEBUG
+      ReservedConcurrency: 10
+      AlarmThreshold: 20        # error count to trigger alarm
+    staging:
+      LogLevel: INFO
+      ReservedConcurrency: 50
+      AlarmThreshold: 10
+    prod:
+      LogLevel: WARN
+      ReservedConcurrency: 200
+      AlarmThreshold: 5
+
+
+# ==============================================================
+# RESOURCES
+# ==============================================================
+Resources:
+
+  # ============================================================
+  # 1. IAM EXECUTION ROLE
+  # ============================================================
+  # Every Lambda function needs an IAM role that defines what AWS
+  # services it can call. This is the ONLY identity the function
+  # has — it cannot use your personal AWS credentials.
+  #
+  # Principle of least privilege: grant only the permissions the
+  # function actually needs. Never use AdministratorAccess.
+  # ============================================================
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AppName}-${Stage}-lambda-role"
+
+      # Trust policy: who can assume this role.
+      # Lambda service must be listed here — otherwise Lambda cannot
+      # use the role to make API calls on your function's behalf.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+
+      # AWS-managed policies attached to the role
+      ManagedPolicyArns:
+        # AWSLambdaBasicExecutionRole: allows writing logs to CloudWatch.
+        # ALWAYS include this — without it your function runs blind (no logs).
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+        # AWSLambdaVPCAccessExecutionRole: needed when Lambda is inside a VPC.
+        # Grants permission to create/delete ENIs for VPC networking.
+        # Only include if you set VpcConfig on the function.
+        # - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+
+        # AWSXRayDaemonWriteAccess: write traces to X-Ray.
+        # Include when TracingConfig Mode = Active.
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+
+      # Inline policy: custom permissions specific to this function.
+      # Split into logical groups using Sid labels for readability.
+      Policies:
+        - PolicyName: !Sub "${AppName}-${Stage}-lambda-policy"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+
+              # ── SQS: read from the trigger queue and its DLQ ───────
+              - Sid: SQSAccess
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource:
+                  - !GetAtt TriggerQueue.Arn
+                  - !GetAtt DeadLetterQueue.Arn
+
+              # ── SQS: send messages (producer role) ─────────────────
+              - Sid: SQSSend
+                Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource:
+                  - !GetAtt TriggerQueue.Arn
+
+              # ── DynamoDB: scoped to specific table only ────────────
+              - Sid: DynamoDBAccess
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:TransactWriteItems
+                Resource:
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AppName}-orders-${Stage}"
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AppName}-orders-${Stage}/index/*"
+
+              # ── S3: read/write to a specific bucket ────────────────
+              - Sid: S3Access
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub "arn:aws:s3:::${AppName}-${Stage}-uploads/*"
+
+              # ── Secrets Manager: read specific secrets only ────────
+              - Sid: SecretsManagerAccess
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:/${AppName}/${Stage}/*"
+
+              # ── SSM Parameter Store: read config params ────────────
+              - Sid: SSMAccess
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                Resource:
+                  - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AppName}/${Stage}/*"
+
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+        - Key: App
+          Value: !Ref AppName
+
+
+  # ============================================================
+  # 2. CLOUDWATCH LOG GROUP
+  # ============================================================
+  # Lambda auto-creates a log group at /aws/lambda/<function-name>
+  # if one doesn't exist. Creating it explicitly in CloudFormation
+  # gives you control over:
+  #   - Retention period (otherwise logs are kept forever = cost)
+  #   - KMS encryption of log data
+  #   - Consistent lifecycle — deleted when stack is deleted
+  # ============================================================
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    # DeletionPolicy: Retain keeps logs after stack deletion (useful for post-mortem)
+    DeletionPolicy: Delete
+    Properties:
+      # Name MUST match /aws/lambda/<FunctionName> exactly —
+      # Lambda writes to this path regardless of what you name the group.
+      LogGroupName: !Sub "/aws/lambda/${AppName}-${Stage}-handler"
+      RetentionInDays: !Ref LogRetentionDays
+      # KmsKeyId: !GetAtt LogGroupKMSKey.Arn   # enable for encrypted logs
+
+
+  # ============================================================
+  # 3. DEAD LETTER QUEUE (for the trigger queue)
+  # ============================================================
+  # When a message fails processing maxReceiveCount times,
+  # SQS moves it here automatically. Always set a DLQ in production
+  # — without it, poison messages are silently discarded.
+  # ============================================================
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Stage}-dlq"
+      # Keep failed messages for 14 days for analysis and replay.
+      MessageRetentionPeriod: 1209600        # 14 days in seconds
+      SqsManagedSseEnabled: true             # encrypt at rest (free)
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+
+
+  # ============================================================
+  # 4. SQS TRIGGER QUEUE
+  # ============================================================
+  # The standard queue that feeds this Lambda function.
+  # Lambda polls this queue automatically via the event source mapping.
+  # ============================================================
+  TriggerQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Stage}-queue"
+
+      # VisibilityTimeout: how long a message is hidden from other
+      # consumers while Lambda is processing it.
+      # Rule: set to AT LEAST 6× your Lambda timeout.
+      # If Lambda crashes before deleting the message, it reappears
+      # automatically after this window — enabling automatic retry.
+      VisibilityTimeout: !If
+        - IsProd
+        - 300           # prod: 5 min (50s Lambda timeout × 6)
+        - 180           # dev: 3 min (30s Lambda timeout × 6)
+
+      # MessageRetentionPeriod: how long SQS keeps unprocessed messages.
+      # Range: 60s (1 min) – 1209600s (14 days).
+      MessageRetentionPeriod: 86400          # 1 day
+
+      # ReceiveMessageWaitTimeSeconds: long polling — Lambda uses this
+      # automatically. 20 = maximum wait, reduces empty API calls.
+      ReceiveMessageWaitTimeSeconds: 20
+
+      # RedrivePolicy: route to DLQ after N failed delivery attempts.
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 3                   # attempts before DLQ routing
+
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+
+
+  # ============================================================
+  # 5. LAMBDA FUNCTION
+  # ============================================================
+  # The core resource. All other resources support this one.
+  # ============================================================
+  LambdaFunction:
+    Type: AWS::Lambda::Function
+    # DependsOn not required here because CloudFormation resolves !GetAtt /
+    # !Ref references automatically. Only use DependsOn when there is an
+    # implicit dependency CloudFormation cannot detect.
+    DependsOn: LambdaLogGroup   # ensure log group exists before function (race condition fix)
+    Properties:
+      FunctionName: !Sub "${AppName}-${Stage}-handler"
+      Description: !Sub "Main handler for ${AppName} (${Stage})"
+
+      # ── Runtime ────────────────────────────────────────────────
+      Runtime: !Ref Runtime
+
+      # ── Architecture ───────────────────────────────────────────
+      # arm64 (Graviton2): ~20% cheaper, ~20% faster for most workloads.
+      # Ensure all native dependencies (sharp, bcrypt, etc.) have arm64 builds.
+      Architectures:
+        - !Ref Architecture
+
+      # ── Handler ────────────────────────────────────────────────
+      # Format: <filename-without-extension>.<exported-function-name>
+      # e.g. "src/handlers/index.handler" calls the `handler` export
+      # from src/handlers/index.js (or .ts after compilation)
+      Handler: src/handlers/index.handler
+
+      # ── Deployment package ─────────────────────────────────────
+      # Option A: upload zip to S3 (production — recommended)
+      Code: !If
+        - UseS3Artifact
+        - S3Bucket: !Ref ArtifactBucket
+          S3Key: !Ref ArtifactKey
+        # Option B: inline code (dev/testing only, max 4 KB, no dependencies)
+        - ZipFile: |
+            exports.handler = async (event, context) => {
+              console.log("Event:", JSON.stringify(event, null, 2));
+              return {
+                statusCode: 200,
+                body: JSON.stringify({ message: "Hello from Lambda!", stage: process.env.STAGE })
+              };
+            };
+
+      # ── Compute ────────────────────────────────────────────────
+      MemorySize: !Ref MemorySize
+      # Memory controls CPU allocation proportionally.
+      # 128 MB = 1/8 vCPU | 1769 MB = 1 full vCPU | 3008 MB = ~2 vCPUs
+      # Increasing memory often reduces execution time enough to offset cost.
+
+      Timeout: !Ref Timeout
+      # API Gateway hard limit: 29 seconds (HTTP API and REST API).
+      # Async invocations (SQS, SNS, EventBridge): up to 900 seconds (15 min).
+
+      # ── IAM role ───────────────────────────────────────────────
+      Role: !GetAtt LambdaExecutionRole.Arn
+
+      # ── Environment variables ──────────────────────────────────
+      # Injected as process.env.* at runtime. Encrypted at rest by KMS.
+      # Max 4 KB total size across all variables.
+      # Do NOT put secrets here — use Secrets Manager or SSM Parameter Store
+      # and fetch them at cold-start (cache the value in module scope).
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          APP_NAME: !Ref AppName
+          LOG_LEVEL: !FindInMap [StageConfig, !Ref Stage, LogLevel]
+          QUEUE_URL: !Ref TriggerQueue
+          DLQ_URL: !Ref DeadLetterQueue
+          AWS_NODEJS_CONNECTION_REUSE_ENABLED: "1"   # reuse HTTPS connections (TCP keep-alive)
+          NODE_OPTIONS: "--enable-source-maps"        # show original source lines in stack traces
+
+      # ── X-Ray tracing ──────────────────────────────────────────
+      # Active:      samples and traces ALL requests (adds ~1ms overhead)
+      # PassThrough: only traces requests already sampled upstream
+      TracingConfig:
+        Mode: !If [UseXRay, Active, PassThrough]
+
+      # ── Layers ─────────────────────────────────────────────────
+      # Up to 5 layers per function. Layers are extracted to /opt/ at runtime.
+      # Use for: shared utility code, large dependencies (node_modules),
+      # Lambda Extensions (Datadog, New Relic, Lumigo).
+      # Layers:
+      #   - !Ref SharedUtilsLayer
+      #   - arn:aws:lambda:ap-south-1:580247275435:layer:LambdaInsightsExtension:53
+
+      # ── Reserved concurrency ───────────────────────────────────
+      # Hard cap on simultaneous executions for this specific function.
+      # Prevents one function from consuming all account-level concurrency.
+      # 0 = disable function (throttle all invocations).
+      ReservedConcurrentExecutions: !FindInMap [StageConfig, !Ref Stage, ReservedConcurrency]
+
+      # ── VPC configuration ──────────────────────────────────────
+      # Required when Lambda must reach RDS, ElastiCache, or other VPC resources.
+      # Add AWSLambdaVPCAccessExecutionRole to the execution role when using VPC.
+      # VpcConfig:
+      #   SecurityGroupIds:
+      #     - !Ref LambdaSecurityGroup
+      #   SubnetIds:
+      #     - !Ref PrivateSubnet1
+      #     - !Ref PrivateSubnet2
+
+      # ── Ephemeral storage ──────────────────────────────────────
+      # /tmp disk space available during invocation (default 512 MB, max 10240 MB).
+      # Use for: decompressing files, temp processing, ML model cache.
+      EphemeralStorage:
+        Size: 512                              # MB (512–10240)
+
+      # ── File system (EFS) ──────────────────────────────────────
+      # Mount an EFS Access Point into the Lambda execution environment.
+      # Use for: sharing large ML models, persistent cache, large read-only data.
+      # Requires VpcConfig to be set.
+      # FileSystemConfigs:
+      #   - Arn: !GetAtt EFSAccessPoint.Arn
+      #     LocalMountPath: /mnt/models
+
+      # ── Dead letter config (for async invocations only) ────────
+      # Async invocations (Event type, SNS, S3 triggers) retry twice on failure.
+      # After retries are exhausted, the event goes here.
+      # Note: for SQS triggers, use the queue's own RedrivePolicy instead.
+      DeadLetterConfig:
+        TargetArn: !GetAtt DeadLetterQueue.Arn
+
+      # ── Snap Start (Java only) ─────────────────────────────────
+      # Dramatically reduces cold start time for Java by taking a snapshot
+      # of the initialized execution environment and restoring it.
+      # Only valid for java11 / java17 / java21 runtimes on x86_64.
+      # SnapStart:
+      #   ApplyOn: PublishedVersions   # None | PublishedVersions
+
+      Tags:
+        Stage: !Ref Stage
+        App: !Ref AppName
+        ManagedBy: CloudFormation
+
+
+  # ============================================================
+  # 6. LAMBDA VERSION (immutable snapshot of $LATEST)
+  # ============================================================
+  # Publishing a version creates an immutable copy of the current
+  # $LATEST code and configuration. Versions are numbered sequentially.
+  # Use versions to make aliases point to specific, stable deployments
+  # and to enable safe rollbacks without redeploying code.
+  #
+  # CloudFormation will publish a new version every time the function
+  # code or configuration changes (because the logical ID is stable).
+  # Use a hash in the Description to force republish on every deploy.
+  # ============================================================
+  LambdaVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref LambdaFunction
+      Description: !Sub "Version deployed at ${Stage}"
+      # ProvisionedConcurrencyConfig is set on the alias, not the version directly.
+
+
+  # ============================================================
+  # 7. LAMBDA ALIAS — named pointer to a version
+  # ============================================================
+  # Aliases let callers always target "prod" or "staging" without
+  # knowing which version number is currently live.
+  # You update the alias to point to a new version when promoting.
+  # Provisioned concurrency must be set on an alias or a specific
+  # version — it cannot be set on $LATEST.
+  # ============================================================
+  LambdaAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      Name: !Ref Stage                          # e.g. "dev", "staging", "prod"
+      FunctionName: !Ref LambdaFunction
+      FunctionVersion: !GetAtt LambdaVersion.Version
+      Description: !Sub "Active ${Stage} alias"
+
+      # ── Canary / weighted routing ──────────────────────────────
+      # Route a percentage of traffic to a different version.
+      # Use during canary deployments: test the new version on a small
+      # % of real traffic before shifting everything over.
+      # RoutingConfig:
+      #   AdditionalVersionWeights:
+      #     "3": 0.1                            # 10% to version 3, 90% stays on FunctionVersion
+
+
+  # ============================================================
+  # 8. PROVISIONED CONCURRENCY (eliminates cold starts)
+  # ============================================================
+  # Pre-initialises N execution environments so the first request
+  # hits a warm instance with zero cold-start latency.
+  # Billed per GB-second even when idle — use only for production
+  # APIs where sub-100ms P99 latency is required.
+  # Must be set on an alias or a numbered version (NOT $LATEST).
+  # ============================================================
+  ProvisionedConcurrencyConfig:
+    Type: AWS::Lambda::ProvisionedConcurrencyConfig
+    Condition: UseProvisionedConcurrency
+    Properties:
+      FunctionName: !Ref LambdaFunction
+      Qualifier: !Ref LambdaAlias              # alias name, e.g. "prod"
+      ProvisionedConcurrentExecutions: !Ref ProvisionedConcurrencyCount
+
+
+  # ============================================================
+  # 9. EVENT SOURCE MAPPING — SQS trigger
+  # ============================================================
+  # Connects the SQS queue to the Lambda function.
+  # Lambda's internal poller reads messages from the queue and
+  # invokes the function synchronously with a batch.
+  # ============================================================
+  SQSEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      # EventSourceArn: the queue that triggers this function.
+      # Must be in the same account and region.
+      EventSourceArn: !GetAtt TriggerQueue.Arn
+
+      # FunctionName: target the alias so traffic routing applies.
+      FunctionName: !Ref LambdaAlias
+
+      # ── Batch settings ─────────────────────────────────────────
+      # BatchSize: number of messages per Lambda invocation (1–10000).
+      # Standard queue: up to 10000. FIFO queue: up to 10.
+      BatchSize: 10
+
+      # MaximumBatchingWindowInSeconds: wait up to N seconds to fill
+      # a batch before invoking. Improves throughput but adds latency.
+      # Range: 0–300. Use 0 for lowest latency; 30+ for high-throughput workers.
+      MaximumBatchingWindowInSeconds: 30
+
+      # ── Partial batch failure (ReportBatchItemFailures) ────────
+      # When enabled, the function returns:
+      #   { batchItemFailures: [{ itemIdentifier: "<messageId>" }] }
+      # SQS only re-queues the failed messages — successful ones are deleted.
+      # Without this, any single failure causes the ENTIRE batch to retry.
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+      # ── Filter criteria ────────────────────────────────────────
+      # Only invoke Lambda for messages matching this pattern.
+      # Reduces invocations and cost for mixed-message queues.
+      # Supports: String exact, prefix, suffix, numeric range, exists check.
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"body": {"eventType": ["ORDER_PLACED", "ORDER_UPDATED"]}}'
+
+      # Enabled: false = pause processing without deleting the trigger.
+      # Use during maintenance windows or incident response.
+      Enabled: true
+
+      # ScalingConfig: limit how many Lambda instances process this queue.
+      # MaximumConcurrency: 2–1000. Defaults to unrestricted.
+      # Use to protect downstream resources (e.g. a DB with limited connections).
+      ScalingConfig:
+        MaximumConcurrency: !FindInMap [StageConfig, !Ref Stage, ReservedConcurrency]
+
+
+  # ============================================================
+  # 10. HTTP API GATEWAY (API GW v2)
+  # ============================================================
+  # HTTP API is the modern, lower-latency, lower-cost replacement
+  # for REST API. ~70% cheaper. Supports JWT authorizers natively.
+  # Use REST API (v1) only if you need: usage plans, API keys,
+  # request/response transformation, AWS WAF integration.
+  # ============================================================
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${AppName}-${Stage}-api"
+      Description: !Sub "HTTP API for ${AppName} (${Stage})"
+      ProtocolType: HTTP             # HTTP | WEBSOCKET
+
+      # ── CORS ───────────────────────────────────────────────────
+      # Only needed when browsers call this API directly.
+      # Restrict AllowOrigins in production — never use "*" with credentials.
+      CorsConfiguration:
+        AllowOrigins:
+          - !If [IsProd, "https://myapp.com", "*"]
+        AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+        AllowHeaders: [Content-Type, Authorization, X-Request-ID]
+        MaxAge: 300                  # how long browsers cache preflight responses (seconds)
+
+      # DisableExecuteApiEndpoint: true = only allow access via custom domain.
+      # Prevents bypassing CloudFront / WAF via the raw execute-api URL.
+      DisableExecuteApiEndpoint: false
+
+      Tags:
+        Stage: !Ref Stage
+
+
+  # ── Lambda integration for the API ─────────────────────────
+  HttpApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY      # AWS_PROXY = Lambda proxy integration (most common)
+      IntegrationUri: !Sub
+        - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations"
+        - FunctionArn: !Ref LambdaAlias
+      PayloadFormatVersion: "2.0"     # 2.0 = HTTP API format; 1.0 = REST API format
+
+      # TimeoutInMillis: API GW waits this long for Lambda to respond.
+      # Max 30000 ms (30s) for HTTP API. Set lower than Lambda timeout.
+      TimeoutInMillis: 29000
+
+
+  # ── Route: GET /health ────────────────────────────────────
+  RouteHealthCheck:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /health"
+      Target: !Sub "integrations/${HttpApiIntegration}"
+      AuthorizationType: NONE        # no auth for health probes
+
+  # ── Route: POST /orders ──────────────────────────────────
+  RouteCreateOrder:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /orders"
+      Target: !Sub "integrations/${HttpApiIntegration}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref HttpApiAuthorizer
+
+  # ── Route: GET /orders/{orderId} ─────────────────────────
+  RouteGetOrder:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /orders/{orderId}"
+      Target: !Sub "integrations/${HttpApiIntegration}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref HttpApiAuthorizer
+
+  # ── Route: $default — catch-all ──────────────────────────
+  RouteDefault:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "$default"
+      Target: !Sub "integrations/${HttpApiIntegration}"
+      AuthorizationType: NONE
+
+  # ── Stage (auto-deploy on every change) ─────────────────
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: !Ref Stage
+      AutoDeploy: true               # automatically deploys on any change to the API
+      # AccessLogSettings: write access logs to CloudWatch
+      # AccessLogSettings:
+      #   DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+      #   Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","status":"$context.status","method":"$context.httpMethod","path":"$context.path","responseLength":"$context.responseLength","duration":"$context.responseLatency"}'
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 500    # max concurrent requests spike
+        ThrottlingRateLimit: 200     # sustained requests/second
+      Tags:
+        Stage: !Ref Stage
+
+  # ── JWT Authorizer (Cognito or any OIDC provider) ────────
+  HttpApiAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref HttpApi
+      AuthorizerType: JWT
+      Name: CognitoAuthorizer
+      IdentitySource:
+        - "$request.header.Authorization"  # extract Bearer token from this header
+      JwtConfiguration:
+        # Issuer: the OIDC/OAuth2 server that signed the token.
+        # For Cognito: https://cognito-idp.<region>.amazonaws.com/<userPoolId>
+        Issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/ap-south-1_XXXXXXXX"
+        # Audience: the client_id(s) that are valid for this API.
+        # API GW rejects tokens issued for a different audience.
+        Audience:
+          - "your-cognito-app-client-id"
+
+  # ── Lambda permission: allow API GW to invoke the function ─
+  # Without this, API Gateway gets a 403 when calling Lambda.
+  HttpApiLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref LambdaAlias
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      # SourceArn restricts which API/stage/route can invoke this function.
+      # Always scope this — prevents other API Gateways in the account invoking it.
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*"
+
+
+  # ============================================================
+  # 11. EVENTBRIDGE SCHEDULE (cron trigger)
+  # ============================================================
+  # Invokes the Lambda on a schedule.
+  # Use cron() for exact times, rate() for simple intervals.
+  # ============================================================
+  ScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AppName}-${Stage}-nightly-job"
+      Description: Trigger Lambda every night at 02:00 UTC
+      # ── Rate expression ────────────────────────────────────────
+      # rate(5 minutes) | rate(1 hour) | rate(7 days)
+      # ScheduleExpression: rate(5 minutes)
+
+      # ── Cron expression ────────────────────────────────────────
+      # cron(Minutes Hours Day-of-month Month Day-of-week Year)
+      # cron(0 2 * * ? *)  = every day at 02:00 UTC
+      # cron(0 9 ? * MON-FRI *) = weekdays at 09:00 UTC
+      # cron(0 0 1 * ? *)  = first day of every month at midnight
+      ScheduleExpression: "cron(0 2 * * ? *)"
+
+      State: ENABLED                 # ENABLED | DISABLED
+
+      Targets:
+        - Id: LambdaTarget
+          Arn: !Ref LambdaAlias
+          # Input: static JSON payload passed to the function as the event body.
+          Input: !Sub |
+            {
+              "action": "nightly-cleanup",
+              "stage": "${Stage}",
+              "triggeredBy": "EventBridge"
+            }
+          # InputTransformer: dynamic input built from the EventBridge event.
+          # InputTransformer:
+          #   InputPathsMap:
+          #     time: "$.time"
+          #   InputTemplate: '{"action": "cleanup", "time": "<time>"}'
+
+  # ── Permission: allow EventBridge to invoke the function ──
+  ScheduleLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref LambdaAlias
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScheduleRule.Arn
+
+
+  # ============================================================
+  # 12. CLOUDWATCH ALARMS
+  # ============================================================
+  # These alarms fire when the function is behaving unexpectedly.
+  # Connect them to an SNS topic to notify your on-call team.
+  # ============================================================
+
+  # ── Alarm: function errors spike ──────────────────────────
+  # Fires when error count exceeds the stage threshold within 5 minutes.
+  # An "error" is any thrown exception or unhandled promise rejection.
+  ErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-lambda-errors"
+      AlarmDescription: Lambda error count is above threshold
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LambdaFunction
+        - Name: Resource
+          Value: !Sub "${LambdaFunction}:${Stage}"  # scoped to the alias
+      Statistic: Sum
+      Period: 300                                    # 5-minute evaluation window
+      EvaluationPeriods: 1
+      Threshold: !FindInMap [StageConfig, !Ref Stage, AlarmThreshold]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      # AlarmActions:
+      #   - !Ref AlertSnsTopic
+      # OKActions:
+      #   - !Ref AlertSnsTopic
+
+  # ── Alarm: throttles (function is being rate-limited) ─────
+  # Fires when reserved concurrency is exhausted — callers get 429.
+  ThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-lambda-throttles"
+      AlarmDescription: Lambda is being throttled — increase reserved concurrency or reduce traffic
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LambdaFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: duration approaching timeout ───────────────────
+  # Fires when P99 duration exceeds 80% of the configured timeout.
+  # A function hitting its timeout hard-kills mid-execution — no
+  # graceful shutdown, no response. Catch this early.
+  DurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-lambda-duration"
+      AlarmDescription: Lambda P99 duration is approaching the timeout limit
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LambdaFunction
+      ExtendedStatistic: p99         # 99th percentile — catches worst-case slow invocations
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Select             # 80% of configured timeout in milliseconds
+        - 0
+        - - !If
+            - IsProd
+            - 24000                  # 80% of 30s = 24s for prod
+            - 24000
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: DLQ has messages (processing failures) ─────────
+  # Fires as soon as a single message lands in the DLQ.
+  # Any DLQ message means a message failed all retries — needs investigation.
+  DLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-dlq-depth"
+      AlarmDescription: Messages are accumulating in the Dead Letter Queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeadLetterQueue.QueueName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: concurrent executions approaching limit ────────
+  ConcurrencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-lambda-concurrency"
+      AlarmDescription: Lambda concurrent executions are near the reserved limit
+      Namespace: AWS/Lambda
+      MetricName: ConcurrentExecutions
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LambdaFunction
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: !Select
+        - 0
+        - - !FindInMap [StageConfig, !Ref Stage, ReservedConcurrency]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+
+# ==============================================================
+# OUTPUTS
+# ==============================================================
+# These values are printed after a successful deploy and can be
+# imported by other stacks using Fn::ImportValue.
+# ==============================================================
+Outputs:
+
+  FunctionName:
+    Description: Lambda function name
+    Value: !Ref LambdaFunction
+    Export:
+      Name: !Sub "${AppName}-${Stage}-FunctionName"
+
+  FunctionArn:
+    Description: Lambda function ARN
+    Value: !GetAtt LambdaFunction.Arn
+    Export:
+      Name: !Sub "${AppName}-${Stage}-FunctionArn"
+
+  AliasArn:
+    Description: Lambda alias ARN (use this as the invoke target)
+    Value: !Ref LambdaAlias
+    Export:
+      Name: !Sub "${AppName}-${Stage}-AliasArn"
+
+  HttpApiEndpoint:
+    Description: HTTP API base URL
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}"
+    Export:
+      Name: !Sub "${AppName}-${Stage}-ApiEndpoint"
+
+  QueueUrl:
+    Description: SQS trigger queue URL
+    Value: !Ref TriggerQueue
+    Export:
+      Name: !Sub "${AppName}-${Stage}-QueueUrl"
+
+  QueueArn:
+    Description: SQS trigger queue ARN
+    Value: !GetAtt TriggerQueue.Arn
+    Export:
+      Name: !Sub "${AppName}-${Stage}-QueueArn"
+
+  DLQUrl:
+    Description: Dead Letter Queue URL
+    Value: !Ref DeadLetterQueue
+    Export:
+      Name: !Sub "${AppName}-${Stage}-DLQUrl"
+
+  ExecutionRoleArn:
+    Description: Lambda execution IAM role ARN
+    Value: !GetAtt LambdaExecutionRole.Arn
+    Export:
+      Name: !Sub "${AppName}-${Stage}-ExecutionRoleArn"

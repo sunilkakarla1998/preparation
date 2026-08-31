@@ -1,0 +1,251 @@
+# ==============================================================
+# serverless-azure-functions.yml — Azure Functions Reference
+# ==============================================================
+# Azure Functions — serverless compute on Azure.
+#
+# HOSTING PLANS:
+#   Consumption   — pay per execution, auto-scale to zero, 5-min timeout
+#   Premium       — pre-warmed instances, no cold start, VNet integration,
+#                   unlimited timeout, custom images
+#   Dedicated     — runs on an App Service Plan (always-on)
+#
+# TRIGGERS COVERED HERE:
+#   HTTP          — REST API / webhook (replaces AWS API Gateway + Lambda)
+#   Timer         — cron schedule (replaces CloudWatch Events)
+#   ServiceBus    — Service Bus queue/topic consumer (see servicebus yml)
+#   Blob          — react to Azure Blob Storage events (replaces S3 trigger)
+#
+# PLUGIN REQUIRED:
+#   serverless-azure-functions  (npm install --save-dev serverless-azure-functions)
+#
+# AUTHENTICATION:
+#   Set these env vars or CI secrets before deploying:
+#     AZURE_SUBSCRIPTION_ID
+#     AZURE_TENANT_ID
+#     AZURE_CLIENT_ID
+#     AZURE_CLIENT_SECRET
+#
+# Deploy:  serverless deploy --config azure/serverless-azure-functions.yml --stage dev
+# Remove:  serverless remove  --config azure/serverless-azure-functions.yml --stage dev
+# ==============================================================
+
+service: myapp-functions
+
+# ----------------------------------------------------------
+# PLUGIN
+# ----------------------------------------------------------
+plugins:
+  - serverless-azure-functions
+
+# ----------------------------------------------------------
+# PROVIDER
+# ----------------------------------------------------------
+provider:
+  name: azure
+  region: eastus                        # Azure region (East US, West Europe, etc.)
+  stage: ${opt:stage, 'dev'}
+  runtime: nodejs18                     # nodejs18 | python3.10 | dotnet6 | java11
+  os: linux                             # linux | windows (linux recommended for non-.NET)
+
+  # ── App Service Plan ──────────────────────────────────────
+  # type: consumption          — serverless, scale to zero (default)
+  # type: premium              — pre-warmed, VNet, no cold starts
+  # type: app (functionapp)    — dedicated App Service Plan
+  type: consumption
+
+  # ── Resource Group ────────────────────────────────────────
+  # All resources are deployed into this resource group.
+  # Created automatically if it does not exist.
+  resourceGroup: myapp-${self:provider.stage}-rg
+
+  # ── Storage Account ───────────────────────────────────────
+  # Azure Functions requires a storage account for state and code packaging.
+  # Name: 3–24 chars, lowercase alphanumeric only.
+  storageAccount:
+    name: myapp${self:provider.stage}sa   # must be globally unique
+    kind: StorageV2                       # StorageV2 | BlobStorage
+    sku:
+      name: Standard_LRS                  # Standard_LRS | Standard_GRS | Premium_LRS
+    allowBlobPublicAccess: false
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: TLS1_2
+
+  # ── App Insights (monitoring) ─────────────────────────────
+  # Gives execution logs, traces, metrics, and live metrics stream.
+  appInsights:
+    name: myapp-${self:provider.stage}-insights
+
+  # ── Function App settings (process.env) ──────────────────
+  # All values appear in Function App → Configuration → Application settings.
+  environment:
+    STAGE: ${self:provider.stage}
+    APP_NAME: ${self:service}
+    # Connection strings — use Key Vault references in production:
+    # e.g. @Microsoft.KeyVault(SecretUri=https://myvault.vault.azure.net/secrets/myconn/)
+    SERVICEBUS_CONNECTION: ${env:SERVICEBUS_CONNECTION, ''}
+    SQL_CONNECTION_STRING: ${env:SQL_CONNECTION_STRING, ''}
+    STORAGE_CONNECTION: ${env:STORAGE_CONNECTION, ''}
+
+  # ── Hosting plan config (Premium only) ───────────────────
+  # Uncomment when type: premium
+  # plan:
+  #   name: myapp-${self:provider.stage}-plan
+  #   sku:
+  #     tier: ElasticPremium
+  #     name: EP1                        # EP1 | EP2 | EP3
+  #   maximumElasticWorkerCount: 10      # max scale-out instance count
+
+  # ── VNet integration (Premium / Dedicated only) ──────────
+  # Allows functions to reach private resources (SQL, Service Bus) over VNet.
+  # vnet:
+  #   name: myapp-vnet
+  #   subnetName: functions-subnet
+
+# ----------------------------------------------------------
+# FUNCTIONS
+# ----------------------------------------------------------
+functions:
+
+  # ── HTTP Trigger: REST API ─────────────────────────────────
+  # Equivalent to AWS API Gateway + Lambda.
+  # authLevel: anonymous | function | admin
+  #   anonymous — no key required (use for public APIs behind APIM)
+  #   function  — requires x-functions-key header or ?code= query param
+  #   admin     — requires master host key
+  httpApi:
+    handler: src/handlers/http.handler
+    description: REST API endpoint handler
+    timeout: 30                           # seconds; max 230 for HTTP triggers
+    events:
+      - http:
+          path: api/users
+          methods: [GET]
+          authLevel: function
+      - http:
+          path: api/users/{id}
+          methods: [GET, PUT, DELETE]
+          authLevel: function
+      - http:
+          path: api/users
+          methods: [POST]
+          authLevel: function
+      - http:
+          path: api/orders
+          methods: [GET, POST]
+          authLevel: function
+
+  # ── HTTP Trigger: Health Check ─────────────────────────────
+  healthCheck:
+    handler: src/handlers/health.handler
+    description: Liveness probe — returns 200 OK
+    events:
+      - http:
+          path: api/health
+          methods: [GET]
+          authLevel: anonymous            # no key needed for health probes
+
+  # ── Timer Trigger: Scheduled cron job ─────────────────────
+  # Uses NCRONTAB format: {second} {minute} {hour} {day} {month} {day-of-week}
+  # Examples:
+  #   "0 */5 * * * *"    — every 5 minutes
+  #   "0 0 2 * * *"      — every day at 02:00 UTC
+  #   "0 0 9 * * 1-5"    — weekdays at 09:00 UTC
+  scheduledJob:
+    handler: src/handlers/scheduled.handler
+    description: Nightly data aggregation job
+    timeout: 300                          # 5 minutes; Consumption plan max is 10 min (600s)
+    events:
+      - timer:
+          schedule: "0 0 2 * * *"         # every night at 02:00 UTC
+          # runOnStartup: true            # trigger immediately on cold start (dev only)
+
+  # ── Blob Trigger: react to new/updated blobs ──────────────
+  # Equivalent to AWS S3 Lambda trigger.
+  # path pattern: container/{name}  where {name} is bound to function parameter
+  processBlobUpload:
+    handler: src/handlers/blob.process
+    description: Process files uploaded to blob storage
+    timeout: 120
+    events:
+      - blob:
+          path: uploads/{name}            # container name = "uploads"
+          connection: STORAGE_CONNECTION  # app setting that holds the connection string
+          source: EventGrid               # EventGrid (recommended) | LogsAndContainers
+
+  # ── ServiceBus Queue Trigger ──────────────────────────────
+  # See servicebus yml for full Service Bus resource definitions.
+  processQueue:
+    handler: src/handlers/queue-consumer.process
+    description: Process messages from Service Bus queue
+    timeout: 300
+    events:
+      - serviceBus:
+          queueName: orders-queue-${self:provider.stage}
+          connection: SERVICEBUS_CONNECTION
+          isSessionsEnabled: false        # true = process messages per session (FIFO per session)
+
+  # ── ServiceBus Topic Subscription Trigger ─────────────────
+  processTopicSubscription:
+    handler: src/handlers/topic-consumer.process
+    description: Process events from Service Bus topic subscription
+    timeout: 300
+    events:
+      - serviceBus:
+          topicName: events-topic-${self:provider.stage}
+          subscriptionName: myapp-subscription
+          connection: SERVICEBUS_CONNECTION
+          isSessionsEnabled: false
+
+# ----------------------------------------------------------
+# PACKAGE
+# ----------------------------------------------------------
+package:
+  # Exclude files not needed in the deployment package.
+  # Smaller packages = faster deploys and cold starts.
+  patterns:
+    - "!.git/**"
+    - "!.github/**"
+    - "!test/**"
+    - "!coverage/**"
+    - "!**/*.test.js"
+    - "!**/*.spec.js"
+    - "!*.md"
+    - "!.env*"
+    - "!node_modules/.cache/**"
+    - "!node_modules/aws-sdk/**"         # not needed on Azure
+
+# ----------------------------------------------------------
+# CUSTOM VARIABLES
+# ----------------------------------------------------------
+custom:
+  # Stage-specific overrides
+  stages:
+    dev:
+      logLevel: DEBUG
+      minInstances: 0
+    staging:
+      logLevel: INFO
+      minInstances: 1
+    prod:
+      logLevel: WARN
+      minInstances: 2
+
+# ----------------------------------------------------------
+# NOTES
+# ----------------------------------------------------------
+# Useful CLI commands:
+#
+#   serverless deploy --stage dev                    — full deploy
+#   serverless deploy function -f httpApi --stage dev — deploy single function
+#   serverless invoke -f httpApi --stage dev          — invoke a function
+#   serverless logs -f httpApi --stage dev            — tail logs
+#   serverless info --stage dev                       — show deployed endpoints
+#   serverless remove --stage dev                     — tear down all resources
+#
+# Key Vault secret reference format (use in environment values):
+#   @Microsoft.KeyVault(SecretUri=https://VAULT.vault.azure.net/secrets/NAME/VERSION)
+#   @Microsoft.KeyVault(VaultName=VAULT;SecretName=NAME)
+#
+# Managed Identity (recommended over client secret for production):
+#   Assign "Key Vault Secrets User" role to the Function App's system-assigned identity.
+#   Then use Key Vault references without storing credentials anywhere.

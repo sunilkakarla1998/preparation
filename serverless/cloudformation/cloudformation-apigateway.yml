@@ -1,0 +1,503 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CloudFormation template — AWS API Gateway: complete production reference.
+  Covers HTTP API (v2) with JWT authorizer, Lambda integration, custom domain,
+  access logging, throttling, WAF, usage plans, and alarms.
+  Also includes a REST API (v1) section for features not available in HTTP API.
+
+# ==============================================================
+# DEPLOY
+#   aws cloudformation deploy \
+#     --template-file cloudformation/cloudformation-apigateway.yml \
+#     --stack-name myapp-apigw-dev \
+#     --parameter-overrides Stage=dev AppName=myapp LambdaArn=arn:aws:lambda:... \
+#     --capabilities CAPABILITY_NAMED_IAM \
+#     --region ap-south-1
+#
+# DELETE
+#   aws cloudformation delete-stack --stack-name myapp-apigw-dev
+# ==============================================================
+
+Parameters:
+
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+
+  AppName:
+    Type: String
+    Default: myapp
+
+  # ── Lambda backend ───────────────────────────────────────────
+  LambdaArn:
+    Type: String
+    Description: >
+      ARN of the Lambda function (or alias) that handles all API requests.
+      Pass the alias ARN (not $LATEST) so traffic routing applies.
+
+  # ── Auth (Cognito / OIDC) ────────────────────────────────────
+  CognitoUserPoolId:
+    Type: String
+    Default: ""
+    Description: Cognito User Pool ID for JWT authorizer (e.g. ap-south-1_XXXXXXXX)
+
+  CognitoAppClientId:
+    Type: String
+    Default: ""
+    Description: Cognito App Client ID that this API accepts tokens for
+
+  # ── Custom domain (optional) ─────────────────────────────────
+  CustomDomainName:
+    Type: String
+    Default: ""
+    Description: Custom domain for the API (e.g. api.myapp.com). Leave empty to skip.
+
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: ACM certificate ARN for the custom domain (must be in same region)
+
+  # ── Throttling ───────────────────────────────────────────────
+  ThrottlingBurstLimit:
+    Type: Number
+    Default: 500
+    Description: Max concurrent requests (burst). Excess requests get 429.
+
+  ThrottlingRateLimit:
+    Type: Number
+    Default: 200
+    Description: Sustained requests per second. Excess requests get 429.
+
+Conditions:
+  IsProd:            !Equals [!Ref Stage, prod]
+  HasCognito:        !Not [!Equals [!Ref CognitoUserPoolId, ""]]
+  HasCustomDomain:   !Not [!Equals [!Ref CustomDomainName, ""]]
+
+Mappings:
+  StageConfig:
+    dev:
+      LogLevel: INFO
+      DataTraceEnabled: true         # log full request/response bodies (dev only — security risk in prod)
+      MetricsEnabled: true
+    staging:
+      LogLevel: ERROR
+      DataTraceEnabled: false
+      MetricsEnabled: true
+    prod:
+      LogLevel: ERROR
+      DataTraceEnabled: false
+      MetricsEnabled: true
+
+
+# ==============================================================
+# RESOURCES
+# ==============================================================
+Resources:
+
+  # ============================================================
+  # 1. CLOUDWATCH LOG GROUP (for API access logs)
+  # ============================================================
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/${AppName}-${Stage}"
+      RetentionInDays: !If [IsProd, 90, 14]
+
+
+  # ============================================================
+  # 2. HTTP API (API Gateway v2) — recommended for most use cases
+  # ============================================================
+  # HTTP API advantages over REST API:
+  #   ~70% cheaper per million API calls
+  #   Lower latency (~10ms less overhead)
+  #   Native JWT authorizer (no Lambda authorizer needed)
+  #   Auto-deploy support
+  #
+  # REST API (v1) advantages (use when you need):
+  #   Usage plans + API keys (rate limiting per consumer)
+  #   Request/response transformation (mapping templates)
+  #   AWS WAF integration directly (HTTP API via WAFv2)
+  #   Resource-based policies (IP allowlist at API level)
+  #   API caching
+  # ============================================================
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${AppName}-${Stage}-http-api"
+      Description: !Sub "HTTP API for ${AppName} (${Stage})"
+      ProtocolType: HTTP
+
+      # ── CORS ──────────────────────────────────────────────────
+      # API Gateway handles CORS preflight (OPTIONS) automatically.
+      # The Lambda function does NOT need to return CORS headers.
+      # In production: restrict AllowOrigins to your actual domain.
+      CorsConfiguration:
+        AllowOrigins:
+          - !If [IsProd, "https://myapp.com", "*"]
+        AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - X-Request-ID
+          - X-Amz-Date
+          - X-Api-Key
+        ExposeHeaders:
+          - X-Request-ID
+          - X-Amzn-Requestid
+        MaxAge: 300
+
+      # DisableExecuteApiEndpoint: hides the raw execute-api URL.
+      # Forces all traffic through your custom domain (after DNS propagation).
+      # Only set true AFTER the custom domain is fully verified and working.
+      DisableExecuteApiEndpoint: false
+
+      Tags:
+        Stage: !Ref Stage
+        App: !Ref AppName
+
+
+  # ============================================================
+  # 3. JWT AUTHORIZER (Cognito or any OIDC provider)
+  # ============================================================
+  # API Gateway validates the JWT token before the Lambda runs.
+  # Invalid/expired tokens return 401 — Lambda never invoked.
+  # Saves Lambda invocation cost + protects your function.
+  # ============================================================
+  JwtAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Condition: HasCognito
+    Properties:
+      ApiId: !Ref HttpApi
+      AuthorizerType: JWT
+      Name: CognitoJWTAuthorizer
+      # IdentitySource: where to extract the token from.
+      # $request.header.Authorization = "Bearer <token>" in the Authorization header.
+      IdentitySource:
+        - "$request.header.Authorization"
+      JwtConfiguration:
+        # Issuer: the OIDC server that issued the token.
+        # API GW downloads the JWKS (public keys) from <Issuer>/.well-known/jwks.json
+        # to verify the token signature. Keys are cached — no extra latency.
+        Issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}"
+        # Audience: the app client ID(s) this API accepts.
+        # Tokens issued for a different client are rejected with 401.
+        Audience:
+          - !Ref CognitoAppClientId
+
+
+  # ============================================================
+  # 4. LAMBDA INTEGRATION
+  # ============================================================
+  # AWS_PROXY passes the full HTTP request to Lambda and returns
+  # whatever Lambda returns as the HTTP response. Your Lambda function
+  # is responsible for building the correct statusCode, headers, body.
+  # ============================================================
+  LambdaIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      # IntegrationUri must be the Lambda function invocation ARN
+      IntegrationUri: !Sub
+        - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FnArn}/invocations"
+        - FnArn: !Ref LambdaArn
+      # PayloadFormatVersion:
+      #   2.0 = HTTP API format (recommended): simpler event + context structure
+      #   1.0 = REST API format: backward-compatible with existing REST Lambda handlers
+      PayloadFormatVersion: "2.0"
+      # TimeoutInMillis: API GW waits this long for Lambda.
+      # Max 30000ms for HTTP API. Set below Lambda timeout to get a
+      # proper 504 back to the client instead of a connection drop.
+      TimeoutInMillis: 29000
+
+
+  # ============================================================
+  # 5. ROUTES
+  # ============================================================
+  # Each route = one HTTP method + path combination.
+  # RouteKey format: "METHOD /path" or "$default" (catch-all).
+  # ============================================================
+
+  # Public route — no auth (health check, login, public content)
+  RouteHealth:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /health"
+      Target: !Sub "integrations/${LambdaIntegration}"
+      AuthorizationType: NONE
+
+  # Protected routes — require valid JWT
+  RouteGetOrders:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /orders"
+      Target: !Sub "integrations/${LambdaIntegration}"
+      AuthorizationType: !If [HasCognito, JWT, NONE]
+      AuthorizerId: !If [HasCognito, !Ref JwtAuthorizer, !Ref AWS::NoValue]
+
+  RouteCreateOrder:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /orders"
+      Target: !Sub "integrations/${LambdaIntegration}"
+      AuthorizationType: !If [HasCognito, JWT, NONE]
+      AuthorizerId: !If [HasCognito, !Ref JwtAuthorizer, !Ref AWS::NoValue]
+
+  RouteGetOrderById:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /orders/{orderId}"
+      Target: !Sub "integrations/${LambdaIntegration}"
+      AuthorizationType: !If [HasCognito, JWT, NONE]
+      AuthorizerId: !If [HasCognito, !Ref JwtAuthorizer, !Ref AWS::NoValue]
+
+  RouteUpdateOrder:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "PUT /orders/{orderId}"
+      Target: !Sub "integrations/${LambdaIntegration}"
+      AuthorizationType: !If [HasCognito, JWT, NONE]
+      AuthorizerId: !If [HasCognito, !Ref JwtAuthorizer, !Ref AWS::NoValue]
+
+  # Catch-all default route — handles anything not matched above
+  RouteDefault:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "$default"
+      Target: !Sub "integrations/${LambdaIntegration}"
+      AuthorizationType: NONE
+
+
+  # ============================================================
+  # 6. STAGE (deployment unit)
+  # ============================================================
+  # Each stage has its own URL, throttle settings, and access logs.
+  # AutoDeploy: true — deploys automatically when routes/integrations change.
+  # Set to false in production to require an explicit deployment step.
+  # ============================================================
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: !Ref Stage
+      AutoDeploy: !If [IsProd, false, true]
+      Description: !Sub "${AppName} ${Stage} stage"
+
+      # ── Access logging ─────────────────────────────────────────
+      # One JSON log record per request — includes request ID, IP, route,
+      # status, latency. Store in CloudWatch for querying with Insights.
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        # JSON log format — every field is queryable in CloudWatch Insights
+        Format: >-
+          {"requestId":"$context.requestId",
+           "ip":"$context.identity.sourceIp",
+           "requestTime":"$context.requestTime",
+           "httpMethod":"$context.httpMethod",
+           "routeKey":"$context.routeKey",
+           "status":"$context.status",
+           "protocol":"$context.protocol",
+           "responseLength":"$context.responseLength",
+           "integrationLatency":"$context.integrationLatency",
+           "responseLatency":"$context.responseLatency",
+           "userAgent":"$context.identity.userAgent",
+           "errorMessage":"$context.error.message",
+           "authorizerError":"$context.authorizer.error"}
+
+      # ── Default route throttling ───────────────────────────────
+      # Applies to ALL routes unless overridden per-route.
+      # Clients exceeding limits receive HTTP 429 Too Many Requests.
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: !Ref ThrottlingBurstLimit
+        ThrottlingRateLimit: !Ref ThrottlingRateLimit
+        # DetailedMetricsEnabled: per-route CloudWatch metrics (extra cost)
+        DetailedMetricsEnabled: !If [IsProd, true, false]
+        # LoggingLevel: INFO | ERROR | OFF (REST API only — not applicable to HTTP API stage)
+
+      # ── Per-route throttle override ────────────────────────────
+      # Override the default throttle for a specific route.
+      # Useful to protect a heavy endpoint or give a critical path more capacity.
+      RouteSettings:
+        "POST /orders":
+          ThrottlingBurstLimit: 100
+          ThrottlingRateLimit: 50
+
+      Tags:
+        Stage: !Ref Stage
+
+
+  # ============================================================
+  # 7. LAMBDA PERMISSION — allow API GW to invoke the function
+  # ============================================================
+  # Without this, API Gateway receives "403 Forbidden" from Lambda.
+  # SourceArn scopes the permission to this specific API only —
+  # another API in the same account cannot invoke this function.
+  # ============================================================
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref LambdaArn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*"
+
+
+  # ============================================================
+  # 8. CUSTOM DOMAIN (optional)
+  # ============================================================
+  # Maps api.myapp.com → this API Gateway.
+  # Prerequisites:
+  #   1. An ACM certificate for the domain (in the SAME region)
+  #   2. A DNS CNAME record pointing your domain to the ApiGatewayDomainName
+  # ============================================================
+  CustomDomain:
+    Type: AWS::ApiGatewayV2::DomainName
+    Condition: HasCustomDomain
+    Properties:
+      DomainName: !Ref CustomDomainName
+      DomainNameConfigurations:
+        - CertificateArn: !Ref CertificateArn
+          EndpointType: REGIONAL       # REGIONAL (recommended) | EDGE (CloudFront)
+          SecurityPolicy: TLS_1_2
+
+  # Map the custom domain to the API stage
+  ApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    Condition: HasCustomDomain
+    Properties:
+      ApiId: !Ref HttpApi
+      DomainName: !Ref CustomDomain
+      Stage: !Ref HttpApiStage
+      # ApiMappingKey: "v1"   # serve this API under api.myapp.com/v1
+      #                       # omit to serve at the root path
+
+
+  # ============================================================
+  # 9. CLOUDWATCH ALARMS
+  # ============================================================
+
+  # ── Alarm: 4xx errors (bad requests, unauthorized, not found) ─
+  # Spike in 4xx often means: expired tokens, broken client code,
+  # or a bad deployment that changed path/method signatures.
+  Api4xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-apigw-4xx"
+      AlarmDescription: API Gateway 4xx error rate is elevated
+      Namespace: AWS/ApiGateway
+      MetricName: 4XXError
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref HttpApi
+        - Name: Stage
+          Value: !Ref Stage
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 50
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: 5xx errors (Lambda errors, timeouts, integration failures) ─
+  # Any 5xx means your API is broken for users — treat as P1 in prod.
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-apigw-5xx"
+      AlarmDescription: API Gateway 5xx errors — Lambda errors or timeouts
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref HttpApi
+        - Name: Stage
+          Value: !Ref Stage
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: latency P99 > 3 seconds ─────────────────────────
+  ApiLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-apigw-latency-p99"
+      AlarmDescription: API Gateway P99 latency exceeds 3 seconds
+      Namespace: AWS/ApiGateway
+      MetricName: IntegrationLatency
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref HttpApi
+        - Name: Stage
+          Value: !Ref Stage
+      ExtendedStatistic: p99
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 3000                  # 3000 milliseconds = 3 seconds
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: request count drops to zero (dead canary) ────────
+  # In production, zero requests for 10 minutes likely means
+  # DNS is broken, the domain is unreachable, or the app is down.
+  ApiZeroRequestsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsProd
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-apigw-zero-requests"
+      AlarmDescription: No requests received in the last 10 minutes — possible outage
+      Namespace: AWS/ApiGateway
+      MetricName: Count
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref HttpApi
+        - Name: Stage
+          Value: !Ref Stage
+      Statistic: Sum
+      Period: 600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching     # missing data = no requests = alarm fires
+
+
+# ==============================================================
+# OUTPUTS
+# ==============================================================
+Outputs:
+
+  HttpApiId:
+    Description: HTTP API ID
+    Value: !Ref HttpApi
+    Export:
+      Name: !Sub "${AppName}-${Stage}-HttpApiId"
+
+  HttpApiEndpoint:
+    Description: HTTP API invoke URL
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}"
+    Export:
+      Name: !Sub "${AppName}-${Stage}-ApiEndpoint"
+
+  CustomDomainTarget:
+    Description: CNAME this value in your DNS to point your custom domain to API GW
+    Condition: HasCustomDomain
+    Value: !GetAtt CustomDomain.RegionalDomainName
+    Export:
+      Name: !Sub "${AppName}-${Stage}-CustomDomainTarget"
+
+  AuthorizerId:
+    Description: JWT Authorizer ID (reference from other stacks)
+    Condition: HasCognito
+    Value: !Ref JwtAuthorizer
+    Export:
+      Name: !Sub "${AppName}-${Stage}-AuthorizerId"

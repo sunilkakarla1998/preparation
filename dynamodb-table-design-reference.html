@@ -1,0 +1,661 @@
+
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DynamoDB Table Design Reference</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    color: #1f2328;
+    background: #ffffff;
+    padding: 40px 24px 80px;
+  }
+
+  .page { max-width: 760px; margin: 0 auto; }
+
+  /* ── Header ── */
+  .header { margin-bottom: 36px; padding-bottom: 20px; border-bottom: 2px solid #e5e7eb; }
+  .header h1 { font-size: 22px; font-weight: 700; color: #1f2328; margin-bottom: 6px; }
+  .header p  { color: #57606a; font-size: 13px; }
+  .badge {
+    display: inline-block; background: #f0f6ff; color: #3b82d4;
+    border: 1px solid #c8dffb; border-radius: 4px;
+    font-size: 11px; font-weight: 600; padding: 2px 8px;
+    margin-right: 6px; letter-spacing: 0.3px;
+  }
+
+  /* ── Section headings ── */
+  h2 {
+    font-size: 15px; font-weight: 700; color: #1f2328;
+    margin: 36px 0 12px;
+    padding-bottom: 6px; border-bottom: 1px solid #e5e7eb;
+    display: flex; align-items: center; gap: 8px;
+  }
+  h2 .num {
+    background: #3b82d4; color: #fff; border-radius: 50%;
+    width: 22px; height: 22px; font-size: 11px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  h3 { font-size: 13px; font-weight: 700; color: #1f2328; margin: 20px 0 8px; }
+
+  /* ── Callout boxes ── */
+  .callout {
+    border-left: 3px solid #3b82d4; background: #f7f9ff;
+    padding: 10px 14px; border-radius: 0 6px 6px 0;
+    font-size: 13px; margin: 14px 0; color: #1f2328;
+  }
+  .callout.warn  { border-color: #e67e22; background: #fffbf5; }
+  .callout.good  { border-color: #27ae60; background: #f5fdf7; }
+  .callout strong { font-weight: 700; }
+
+  /* ── Tables ── */
+  .tbl-wrap { overflow-x: auto; margin: 12px 0 20px; border-radius: 6px; border: 1px solid #e5e7eb; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  thead tr { background: #f7f8fa; }
+  th {
+    text-align: left; padding: 8px 12px;
+    font-weight: 700; color: #57606a; font-size: 11px;
+    letter-spacing: 0.4px; text-transform: uppercase;
+    border-bottom: 1px solid #e5e7eb;
+    white-space: nowrap;
+  }
+  td { padding: 7px 12px; border-bottom: 1px solid #f0f1f3; vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: #fafbfc; }
+
+  /* key badges */
+  .pk  { background: #fff0f0; color: #c0392b; border: 1px solid #f5c6cb; padding: 1px 6px; border-radius: 3px; font-weight: 700; font-size: 11px; white-space: nowrap; }
+  .sk  { background: #f0f8ff; color: #2980b9; border: 1px solid #b8d9f7; padding: 1px 6px; border-radius: 3px; font-weight: 700; font-size: 11px; white-space: nowrap; }
+  .gsi { background: #f3f0ff; color: #7c5cd8; border: 1px solid #d3c9f7; padding: 1px 6px; border-radius: 3px; font-weight: 700; font-size: 11px; white-space: nowrap; }
+  .ttl { background: #fff8e1; color: #e67e22; border: 1px solid #fad47a; padding: 1px 6px; border-radius: 3px; font-weight: 700; font-size: 11px; white-space: nowrap; }
+  .dim { color: #8b95a1; font-size: 12px; }
+
+  /* ── Code blocks ── */
+  pre {
+    background: #f7f8fa; border: 1px solid #e5e7eb; border-radius: 6px;
+    padding: 14px 16px; font-size: 12px; line-height: 1.7;
+    overflow-x: auto; margin: 10px 0 16px;
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    color: #1f2328;
+  }
+  code {
+    background: #f0f1f3; border-radius: 3px; padding: 1px 5px;
+    font-size: 12px;
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    color: #c0392b;
+  }
+  .kw  { color: #3b82d4; font-weight: 700; }   /* keyword */
+  .str { color: #27ae60; }                       /* string  */
+  .cmt { color: #8b95a1; font-style: italic; }  /* comment */
+  .num { color: #e67e22; }                       /* number  */
+
+  /* ── Two-column rule list ── */
+  .rules { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }
+  .rule {
+    background: #f7f8fa; border: 1px solid #e5e7eb; border-radius: 6px;
+    padding: 10px 12px;
+  }
+  .rule .title { font-weight: 700; font-size: 12.5px; color: #1f2328; margin-bottom: 3px; }
+  .rule .desc  { font-size: 12px; color: #57606a; }
+
+  /* ── Do / Don't ── */
+  .dos-donts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 12px 0; }
+  .do   { background: #f5fdf7; border: 1px solid #b6e9c9; border-radius: 6px; padding: 12px; }
+  .dont { background: #fff5f5; border: 1px solid #f5c6cb; border-radius: 6px; padding: 12px; }
+  .do   .label { color: #27ae60; font-weight: 700; font-size: 11px; margin-bottom: 6px; letter-spacing: 0.4px; }
+  .dont .label { color: #c0392b; font-weight: 700; font-size: 11px; margin-bottom: 6px; letter-spacing: 0.4px; }
+  .do li, .dont li { font-size: 12.5px; color: #1f2328; margin-left: 14px; margin-bottom: 4px; }
+
+  /* ── Access pattern cards ── */
+  .ap-card {
+    border: 1px solid #e5e7eb; border-radius: 6px;
+    margin: 12px 0; overflow: hidden;
+  }
+  .ap-header {
+    display: flex; align-items: center; gap: 10px;
+    background: #f7f8fa; padding: 9px 14px;
+    border-bottom: 1px solid #e5e7eb;
+  }
+  .ap-num {
+    background: #3b82d4; color: #fff;
+    border-radius: 50%; width: 20px; height: 20px;
+    font-size: 11px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .ap-title { font-weight: 700; font-size: 13px; color: #1f2328; flex: 1; }
+  .ap-body { padding: 12px 14px; }
+  .ap-body pre { margin: 6px 0 0; }
+
+  .key-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; font-size: 12px; color: #57606a; }
+  .key-row span { display: flex; align-items: center; gap: 4px; }
+
+  /* ── Legend ── */
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; margin: 8px 0 16px; }
+
+  /* ── Footer ── */
+  .footer {
+    margin-top: 60px; padding-top: 16px;
+    border-top: 1px solid #e5e7eb;
+    text-align: center; font-size: 11px; color: #8b95a1;
+  }
+
+  @media (max-width: 600px) {
+    .rules, .dos-donts { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  
+  <div class="header">
+    <h1>DynamoDB Table Design Reference</h1>
+    <p style="margin-bottom:10px">
+      Complete guide to single-table design, access patterns, GSI/LSI, TTL, and query optimisation — with real data examples.
+    </p>
+    <span class="badge">Single-Table Design</span>
+    <span class="badge">Access Patterns</span>
+    <span class="badge">GSI / LSI</span>
+    <span class="badge">TTL</span>
+    <span class="badge">Query Optimisation</span>
+  </div>
+
+
+  
+  <h2><span class="num">1</span>Core Concept — Design Around Access Patterns</h2>
+
+  <div class="callout">
+    <strong>Most important rule:</strong> In SQL you design the schema first, then write queries.
+    In DynamoDB you define your <em>access patterns</em> first, then design the keys to support them.
+    Every query must use the primary key — full-table scans are expensive and slow.
+  </div>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>Attribute</th><th>Role</th><th>Also called</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><span class="pk">PK</span></td><td>Partition Key</td><td>HASH key</td><td>Determines which DynamoDB shard stores the item. All items with the same PK live together.</td></tr>
+        <tr><td><span class="sk">SK</span></td><td>Sort Key</td><td>RANGE key</td><td>Sorts items within a partition. Enables range queries: <code>begins_with</code>, <code>BETWEEN</code>, <code>&gt;=</code>.</td></tr>
+        <tr><td><span class="gsi">GSI1_PK</span></td><td>GSI Partition Key</td><td>Index key</td><td>Alternative access dimension. Enables queries on non-primary-key attributes.</td></tr>
+        <tr><td><span class="ttl">expiresAt</span></td><td>TTL attribute</td><td>Expiry</td><td>Unix epoch (seconds). DynamoDB auto-deletes the item after this time. No code needed.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="legend">
+    <span class="pk">PK</span> Partition Key  
+    <span class="sk">SK</span> Sort Key  
+    <span class="gsi">GSI</span> Global Secondary Index  
+    <span class="ttl">TTL</span> Auto-expiry
+  </div>
+
+
+  
+  <h2><span class="num">2</span>Sample Table — E-Commerce App (Single Table)</h2>
+
+  <div class="callout">
+    All entity types (Users, Orders, Order Items, Products, Sessions) live in <strong>one table</strong>.
+    The <code>PK</code> and <code>SK</code> use prefixes (<code>USER#</code>, <code>ORDER#</code>) to distinguish them
+    and prevent key collisions.
+  </div>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>PK</th><th>SK</th>
+          <th>GSI1_PK</th><th>GSI1_SK</th>
+          <th>name / title</th><th>email</th>
+          <th>status</th><th>total</th>
+          <th>productId</th><th>qty</th>
+          <th>createdAt</th><th>expiresAt</th>
+        </tr>
+      </thead>
+      <tbody>
+        
+        <tr style="background:#fff8f8">
+          <td><span class="pk">USER#U001</span></td>
+          <td><span class="sk">PROFILE</span></td>
+          <td><span class="gsi">EMAIL#alice@ex.com</span></td>
+          <td><span class="gsi">USER#U001</span></td>
+          <td>Alice</td><td>alice@ex.com</td>
+          <td>ACTIVE</td><td class="dim">—</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>2024-01-10</td><td class="dim">—</td>
+        </tr>
+        <tr style="background:#fff8f8">
+          <td><span class="pk">USER#U002</span></td>
+          <td><span class="sk">PROFILE</span></td>
+          <td><span class="gsi">EMAIL#bob@ex.com</span></td>
+          <td><span class="gsi">USER#U002</span></td>
+          <td>Bob</td><td>bob@ex.com</td>
+          <td>ACTIVE</td><td class="dim">—</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>2024-01-12</td><td class="dim">—</td>
+        </tr>
+        
+        <tr style="background:#f0f8ff">
+          <td><span class="pk">USER#U001</span></td>
+          <td><span class="sk">ORDER#2024-01-15#O001</span></td>
+          <td><span class="gsi">ORDER#O001</span></td>
+          <td><span class="gsi">2024-01-15</span></td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>PLACED</td><td>149.99</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>2024-01-15</td><td class="dim">—</td>
+        </tr>
+        <tr style="background:#f0f8ff">
+          <td><span class="pk">USER#U001</span></td>
+          <td><span class="sk">ORDER#2024-01-20#O002</span></td>
+          <td><span class="gsi">ORDER#O002</span></td>
+          <td><span class="gsi">2024-01-20</span></td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>SHIPPED</td><td>89.50</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>2024-01-20</td><td class="dim">—</td>
+        </tr>
+        <tr style="background:#f0f8ff">
+          <td><span class="pk">USER#U002</span></td>
+          <td><span class="sk">ORDER#2024-02-01#O003</span></td>
+          <td><span class="gsi">ORDER#O003</span></td>
+          <td><span class="gsi">2024-02-01</span></td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>DELIVERED</td><td>210.00</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>2024-02-01</td><td class="dim">—</td>
+        </tr>
+        
+        <tr style="background:#f5f0ff">
+          <td><span class="pk">ORDER#O001</span></td>
+          <td><span class="sk">ITEM#P001</span></td>
+          <td><span class="gsi">STATUS#PLACED</span></td>
+          <td><span class="gsi">2024-01-15</span></td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>P001</td><td>2</td>
+          <td>2024-01-15</td><td class="dim">—</td>
+        </tr>
+        <tr style="background:#f5f0ff">
+          <td><span class="pk">ORDER#O001</span></td>
+          <td><span class="sk">ITEM#P002</span></td>
+          <td><span class="gsi">STATUS#PLACED</span></td>
+          <td><span class="gsi">2024-01-15</span></td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>P002</td><td>1</td>
+          <td>2024-01-15</td><td class="dim">—</td>
+        </tr>
+        
+        <tr style="background:#f5fff8">
+          <td><span class="pk">PRODUCT#P001</span></td>
+          <td><span class="sk">METADATA</span></td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>Laptop</td><td class="dim">—</td>
+          <td>IN_STOCK</td><td>999.00</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>2024-01-01</td><td class="dim">—</td>
+        </tr>
+        <tr style="background:#f5fff8">
+          <td><span class="pk">PRODUCT#P002</span></td>
+          <td><span class="sk">METADATA</span></td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>Mouse</td><td class="dim">—</td>
+          <td>IN_STOCK</td><td>29.99</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>2024-01-01</td><td class="dim">—</td>
+        </tr>
+        
+        <tr style="background:#fffbf0">
+          <td><span class="pk">SESSION#S001</span></td>
+          <td><span class="sk">DATA</span></td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td>2024-01-15</td>
+          <td><span class="ttl">1705449600</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <strong>Why is the date in the Sort Key?</strong> <code>ORDER#2024-01-15#O001</code><br />
+    ISO date strings sort <em>lexicographically</em> the same way they sort chronologically.
+    <code>"2024-01-15" &lt; "2024-01-20"</code> both alphabetically and as dates.
+    This lets you use <code>BETWEEN</code> and <code>begins_with</code> for date-range queries.
+  </div>
+
+
+  
+  <h2><span class="num">3</span>Access Patterns &amp; Queries</h2>
+
+  
+  <div class="ap-card">
+    <div class="ap-header">
+      <span class="ap-num">1</span>
+      <span class="ap-title">Get a user's profile</span>
+      <span class="badge">GetItem</span>
+    </div>
+    <div class="ap-body">
+      <div class="key-row">
+        <span><span class="pk">PK</span> = USER#U001</span>
+        <span><span class="sk">SK</span> = PROFILE</span>
+      </div>
+<pre><span class="cmt">// Exact key lookup — O(1), cheapest possible read, 0.5 RCU</span>
+{
+  Key: {
+    PK: <span class="str">"USER#U001"</span>,
+    SK: <span class="str">"PROFILE"</span>
+  }
+}</pre>
+    </div>
+  </div>
+
+  
+  <div class="ap-card">
+    <div class="ap-header">
+      <span class="ap-num">2</span>
+      <span class="ap-title">Get all orders for a user</span>
+      <span class="badge">Query</span>
+    </div>
+    <div class="ap-body">
+      <div class="key-row">
+        <span><span class="pk">PK</span> = USER#U001</span>
+        <span><span class="sk">SK</span> begins_with ORDER#</span>
+      </div>
+<pre><span class="cmt">// Query within one partition — only returns this user's orders</span>
+{
+  KeyConditionExpression: <span class="str">"PK = :pk AND begins_with(SK, :prefix)"</span>,
+  ExpressionAttributeValues: {
+    <span class="str">":pk"</span>:     <span class="str">"USER#U001"</span>,
+    <span class="str">":prefix"</span>: <span class="str">"ORDER#"</span>
+  }
+}
+<span class="cmt">// Returns O001 and O002 — Bob's orders are in a different partition</span></pre>
+    </div>
+  </div>
+
+  
+  <div class="ap-card">
+    <div class="ap-header">
+      <span class="ap-num">3</span>
+      <span class="ap-title">Get orders for a user in a date range</span>
+      <span class="badge">Query + BETWEEN</span>
+    </div>
+    <div class="ap-body">
+      <div class="key-row">
+        <span><span class="pk">PK</span> = USER#U001</span>
+        <span><span class="sk">SK</span> BETWEEN ORDER#2024-01-01 AND ORDER#2024-01-31</span>
+      </div>
+<pre>{
+  KeyConditionExpression: <span class="str">"PK = :pk AND SK BETWEEN :start AND :end"</span>,
+  ExpressionAttributeValues: {
+    <span class="str">":pk"</span>:    <span class="str">"USER#U001"</span>,
+    <span class="str">":start"</span>: <span class="str">"ORDER#2024-01-01"</span>,
+    <span class="str">":end"</span>:   <span class="str">"ORDER#2024-01-31"</span>
+  },
+  ScanIndexForward: <span class="kw">false</span>  <span class="cmt">// newest first (DESC)</span>
+}</pre>
+    </div>
+  </div>
+
+  
+  <div class="ap-card">
+    <div class="ap-header">
+      <span class="ap-num">4</span>
+      <span class="ap-title">Get all items in an order</span>
+      <span class="badge">Query</span>
+    </div>
+    <div class="ap-body">
+      <div class="key-row">
+        <span><span class="pk">PK</span> = ORDER#O001</span>
+        <span><span class="sk">SK</span> begins_with ITEM#</span>
+      </div>
+<pre>{
+  KeyConditionExpression: <span class="str">"PK = :pk AND begins_with(SK, :prefix)"</span>,
+  ExpressionAttributeValues: {
+    <span class="str">":pk"</span>:     <span class="str">"ORDER#O001"</span>,
+    <span class="str">":prefix"</span>: <span class="str">"ITEM#"</span>
+  }
+}
+<span class="cmt">// Returns ITEM#P001 and ITEM#P002 in one read</span></pre>
+    </div>
+  </div>
+
+  
+  <div class="ap-card">
+    <div class="ap-header">
+      <span class="ap-num">5</span>
+      <span class="ap-title">Look up a user by email</span>
+      <span class="badge">GSI Query</span>
+    </div>
+    <div class="ap-body">
+      <div class="key-row">
+        <span><span class="gsi">GSI1_PK</span> = EMAIL#alice@ex.com</span>
+        <span style="color:#57606a;font-size:12px">Base table can't query by email — GSI enables this</span>
+      </div>
+<pre>{
+  IndexName: <span class="str">"GSI1"</span>,
+  KeyConditionExpression: <span class="str">"GSI1_PK = :email"</span>,
+  ExpressionAttributeValues: {
+    <span class="str">":email"</span>: <span class="str">"EMAIL#alice@ex.com"</span>
+  }
+}
+<span class="cmt">// Returns Alice's USER#U001 item — no Scan needed</span></pre>
+    </div>
+  </div>
+
+  
+  <div class="ap-card">
+    <div class="ap-header">
+      <span class="ap-num">6</span>
+      <span class="ap-title">Admin: all PLACED orders sorted by date</span>
+      <span class="badge">GSI Query</span>
+    </div>
+    <div class="ap-body">
+      <div class="key-row">
+        <span><span class="gsi">GSI1_PK</span> = STATUS#PLACED</span>
+        <span><span class="gsi">GSI1_SK</span> &gt;= 2024-01-01</span>
+      </div>
+<pre>{
+  IndexName: <span class="str">"GSI1"</span>,
+  KeyConditionExpression: <span class="str">"GSI1_PK = :status AND GSI1_SK &gt;= :since"</span>,
+  ExpressionAttributeValues: {
+    <span class="str">":status"</span>: <span class="str">"STATUS#PLACED"</span>,
+    <span class="str">":since"</span>:  <span class="str">"2024-01-01"</span>
+  },
+  ScanIndexForward: <span class="kw">false</span>  <span class="cmt">// newest first</span>
+}</pre>
+    </div>
+  </div>
+
+  
+  <div class="ap-card">
+    <div class="ap-header">
+      <span class="ap-num">7</span>
+      <span class="ap-title">Write a session with TTL auto-expiry</span>
+      <span class="badge">PutItem + TTL</span>
+    </div>
+    <div class="ap-body">
+      <div class="key-row">
+        <span><span class="ttl">expiresAt</span> = Unix epoch seconds — DynamoDB deletes automatically</span>
+      </div>
+<pre><span class="cmt">// Session expires in 1 hour — no cron job needed</span>
+<span class="kw">const</span> expiresAt = Math.floor(Date.now() / <span class="num">1000</span>) + <span class="num">3600</span>;
+
+{
+  Item: {
+    PK:        <span class="str">"SESSION#S001"</span>,
+    SK:        <span class="str">"DATA"</span>,
+    userId:    <span class="str">"U001"</span>,
+    token:     <span class="str">"abc123"</span>,
+    expiresAt: expiresAt   <span class="cmt">// Number (Unix epoch) — must NOT be a string</span>
+  }
+}
+<span class="cmt">// DynamoDB deletes this item within ~48h after expiresAt passes</span></pre>
+    </div>
+  </div>
+
+  
+  <div class="ap-card">
+    <div class="ap-header">
+      <span class="ap-num">8</span>
+      <span class="ap-title">Conditional write — prevent duplicate orders</span>
+      <span class="badge">PutItem + Condition</span>
+    </div>
+    <div class="ap-body">
+<pre><span class="cmt">// Fails if an item with this PK+SK already exists</span>
+<span class="cmt">// Prevents double-submit without a read-before-write</span>
+{
+  Item: { PK: <span class="str">"ORDER#O001"</span>, SK: <span class="str">"METADATA"</span>, ... },
+  ConditionExpression: <span class="str">"attribute_not_exists(PK)"</span>
+}
+<span class="cmt">// Throws ConditionalCheckFailedException if order already exists</span></pre>
+    </div>
+  </div>
+
+
+  
+  <h2><span class="num">4</span>Sort Key Operators — What You Can Query</h2>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>Operator</th><th>Example SK value</th><th>Use case</th></tr></thead>
+      <tbody>
+        <tr><td><code>=</code></td><td><code>PROFILE</code></td><td>Exact match — get one specific record</td></tr>
+        <tr><td><code>begins_with</code></td><td><code>ORDER#</code></td><td>All items of a type within a partition</td></tr>
+        <tr><td><code>BETWEEN x AND y</code></td><td><code>ORDER#2024-01-01</code> → <code>ORDER#2024-01-31</code></td><td>Date range queries</td></tr>
+        <tr><td><code>&gt;=</code></td><td><code>ORDER#2024-01-15</code></td><td>All orders since a date</td></tr>
+        <tr><td><code>&lt;=</code></td><td><code>ORDER#2024-01-15</code></td><td>All orders before a date</td></tr>
+        <tr><td><code>ScanIndexForward: false</code></td><td>—</td><td>Return results newest-first (DESC)</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout warn">
+    <strong>FilterExpression ≠ KeyConditionExpression.</strong>
+    <code>FilterExpression</code> is applied <em>after</em> DynamoDB reads the data — it does NOT reduce the RCU (read cost). Always narrow the result set with <code>KeyConditionExpression</code> first, then use <code>FilterExpression</code> only for fine-tuning.
+  </div>
+
+
+  
+  <h2><span class="num">5</span>GSI vs LSI — Which Index to Use</h2>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th></th><th>GSI (Global Secondary Index)</th><th>LSI (Local Secondary Index)</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Partition Key</strong></td><td>Any attribute (different from base table)</td><td>Must be the <strong>same</strong> as base table PK</td></tr>
+        <tr><td><strong>Sort Key</strong></td><td>Any attribute</td><td>A different attribute (alternate sort order)</td></tr>
+        <tr><td><strong>Created</strong></td><td>Anytime — even after table has data</td><td>Only at table creation time</td></tr>
+        <tr><td><strong>Consistency</strong></td><td>Eventually consistent only</td><td>Strongly consistent available</td></tr>
+        <tr><td><strong>Storage</strong></td><td>Separate partition from base table</td><td>Shares the 10 GB per-partition limit</td></tr>
+        <tr><td><strong>Max per table</strong></td><td>20 GSIs</td><td>5 LSIs</td></tr>
+        <tr><td><strong>Use when</strong></td><td>Querying on a completely different dimension — e.g. by email, by status, by date across all users</td><td>Alternate sort order within the same user's partition — e.g. sort by <code>updatedAt</code> instead of <code>createdAt</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+
+  
+  <h2><span class="num">6</span>Key Design Rules</h2>
+
+  <div class="rules">
+    <div class="rule">
+      <div class="title">Use prefixes on PK/SK</div>
+      <div class="desc"><code>USER#</code>, <code>ORDER#</code>, <code>PRODUCT#</code> — lets multiple entity types share one table without key collisions.</div>
+    </div>
+    <div class="rule">
+      <div class="title">Store dates as ISO strings</div>
+      <div class="desc"><code>"2024-01-15"</code> not <code>1705449600</code>. ISO strings sort lexicographically = chronologically. Enables all SK range operators.</div>
+    </div>
+    <div class="rule">
+      <div class="title">Add a GSI for every extra access pattern</div>
+      <div class="desc">Each new query dimension (by email, by status, by date) needs its own GSI. Define them upfront.</div>
+    </div>
+    <div class="rule">
+      <div class="title">Set TTL on temporary items</div>
+      <div class="desc">Sessions, OTPs, rate-limit windows, temporary locks — use <code>expiresAt</code> (Unix epoch Number). DynamoDB cleans them up automatically.</div>
+    </div>
+    <div class="rule">
+      <div class="title">Use ProjectionExpression</div>
+      <div class="desc">Only fetch attributes you need. Reduces RCU cost and payload size. Especially important for GSIs with many attributes.</div>
+    </div>
+    <div class="rule">
+      <div class="title">Use ConditionExpression on writes</div>
+      <div class="desc"><code>attribute_not_exists(PK)</code> prevents duplicate inserts. No extra read-before-write needed. Cheaper and atomic.</div>
+    </div>
+    <div class="rule">
+      <div class="title">High-cardinality partition keys</div>
+      <div class="desc"><code>USER#&lt;uuid&gt;</code> distributes load evenly across shards. <code>STATUS#PLACED</code> for all orders = hot partition under high load.</div>
+    </div>
+    <div class="rule">
+      <div class="title">Never Scan in production</div>
+      <div class="desc">Scan reads every item in the table. Cost scales with table size, not result size. Always use Query or GetItem instead.</div>
+    </div>
+  </div>
+
+
+  
+  <h2><span class="num">7</span>Do / Don't</h2>
+
+  <div class="dos-donts">
+    <div class="dont">
+      <div class="label">✗ DON'T</div>
+      <ul>
+        <li>Use <code>Scan + FilterExpression</code> to find PLACED orders — reads entire table</li>
+        <li>Store <code>createdAt</code> as a Number timestamp in the SK — breaks range queries</li>
+        <li>Put every entity type in its own table — needs multiple round-trips for related data</li>
+        <li>Use low-cardinality PKs like <code>STATUS#PLACED</code> for high-write paths — creates hot partitions</li>
+        <li>Read before write to check uniqueness — use <code>attribute_not_exists</code> instead</li>
+        <li>Store secrets or large blobs in DynamoDB — max item size is 400 KB</li>
+      </ul>
+    </div>
+    <div class="do">
+      <div class="label">✓ DO</div>
+      <ul>
+        <li>Query GSI where <code>GSI1_PK = "STATUS#PLACED"</code> — reads only matching rows</li>
+        <li>Store dates as ISO strings <code>"2024-01-15"</code> in the SK for range queries</li>
+        <li>Single-table design with PK prefixes — one Query returns user + orders together</li>
+        <li>Use <code>USER#&lt;uuid&gt;</code> as PK — evenly distributed across all shards</li>
+        <li>Use <code>ConditionExpression: "attribute_not_exists(PK)"</code> on inserts</li>
+        <li>Store files in S3, save only the S3 key reference in DynamoDB</li>
+      </ul>
+    </div>
+  </div>
+
+
+  
+  <h2><span class="num">8</span>Billing — Read &amp; Write Capacity Units</h2>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>Operation</th><th>Cost</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td><strong>GetItem (eventual)</strong></td><td>0.5 RCU per 4 KB</td><td>Cheapest read — use when you know the exact PK+SK</td></tr>
+        <tr><td><strong>GetItem (strong)</strong></td><td>1 RCU per 4 KB</td><td>Always latest data — use post-write reads</td></tr>
+        <tr><td><strong>Query (eventual)</strong></td><td>0.5 RCU per 4 KB read</td><td>Charged for all items read, not just returned</td></tr>
+        <tr><td><strong>Scan</strong></td><td>0.5 RCU per 4 KB read</td><td>Reads entire table — avoid in production</td></tr>
+        <tr><td><strong>PutItem / UpdateItem</strong></td><td>1 WCU per 1 KB</td><td>Rounded up to nearest KB</td></tr>
+        <tr><td><strong>TransactWrite</strong></td><td>2 WCU per item per 1 KB</td><td>Costs 2× — use only when atomicity is required</td></tr>
+        <tr><td><strong>GSI read</strong></td><td>Same as base table</td><td>Uses separate RCU from the index projection</td></tr>
+        <tr><td><strong>TTL delete</strong></td><td>Free</td><td>DynamoDB deletes expired items at no charge</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout good">
+    <strong>On-demand vs Provisioned:</strong> Use <strong>PAY_PER_REQUEST</strong> (on-demand) for unpredictable or spiky traffic — you pay per operation, scales to zero. Use <strong>PROVISIONED</strong> with auto-scaling for steady high-volume workloads — cheaper per operation but requires capacity planning.
+  </div>
+
+
+  <div class="footer">Made with IBM Bob</div>
+</div>
+</body>
+</html>

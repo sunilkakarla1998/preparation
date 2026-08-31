@@ -1,0 +1,525 @@
+# ==============================================================
+# serverless-azure-sql.yml — Azure SQL Server Reference
+# ==============================================================
+# Azure SQL — fully managed SQL Server in the cloud.
+#
+# DEPLOYMENT MODELS:
+#   Single Database   — isolated DB with its own resources; most flexible
+#   Elastic Pool      — share resources across multiple DBs; cost-efficient
+#                       when DBs have different peak times
+#   Managed Instance  — near 100% SQL Server compatibility; supports SQL Agent,
+#                       CLR, cross-DB queries, linked servers; VNet-injected
+#
+# SERVICE TIERS (DTU model — simple, fixed bundles):
+#   Basic    — dev/test, 2 GB storage, 5 DTUs
+#   Standard — S0–S12, production workloads
+#   Premium  — P1–P15, OLTP, in-memory, read replicas
+#
+# SERVICE TIERS (vCore model — recommended, more control):
+#   General Purpose  — balanced; 2–80 vCores, auto-scale storage to 4 TB
+#   Business Critical — high performance + read replica; in-memory OLTP
+#   Hyperscale       — unlimited storage, fast backups, up to 100 TB
+#
+# SERVERLESS TIER (vCore only, General Purpose):
+#   Auto-pauses when idle (configurable), auto-resumes on connection.
+#   Billed per second of compute when active — ideal for intermittent workloads.
+#
+# CONNECTIVITY from Azure Functions:
+#   Option 1: Public endpoint + firewall rules (simpler, fine for dev/staging)
+#   Option 2: Private endpoint / VNet injection (production recommended)
+#   Option 3: Managed Identity (no password in connection string — use this!)
+#
+# PLUGIN REQUIRED:
+#   serverless-azure-functions  (npm install --save-dev serverless-azure-functions)
+#
+# Deploy:  serverless deploy --config azure/serverless-azure-sql.yml --stage dev
+# ==============================================================
+
+service: myapp-sql
+
+plugins:
+  - serverless-azure-functions
+
+# ----------------------------------------------------------
+# PROVIDER
+# ----------------------------------------------------------
+provider:
+  name: azure
+  region: eastus
+  stage: ${opt:stage, 'dev'}
+  runtime: nodejs18
+  os: linux
+  type: consumption
+  resourceGroup: myapp-${self:provider.stage}-rg
+
+  storageAccount:
+    name: myapp${self:provider.stage}sa
+    kind: StorageV2
+    sku:
+      name: Standard_LRS
+    allowBlobPublicAccess: false
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: TLS1_2
+
+  appInsights:
+    name: myapp-${self:provider.stage}-insights
+
+  environment:
+    STAGE: ${self:provider.stage}
+    APP_NAME: ${self:service}
+
+    # ── Connection string (choose one approach) ───────────────
+    #
+    # Option A — SQL Authentication (username + password):
+    #   Server=tcp:<server>.database.windows.net,1433;Initial Catalog=myapp;
+    #   Persist Security Info=False;User ID=appuser;Password=<password>;
+    #   MultipleActiveResultSets=False;Encrypt=True;TrustServerCertificate=False;
+    #   Connection Timeout=30;
+    #
+    # Option B — Managed Identity (recommended, no password):
+    #   Server=tcp:<server>.database.windows.net,1433;Initial Catalog=myapp;
+    #   Authentication=Active Directory Managed Identity;Encrypt=True;
+    #
+    # Store the full connection string in Key Vault and reference it:
+    SQL_CONNECTION_STRING: ${env:SQL_CONNECTION_STRING, ''}
+
+    # DB name exposed separately for convenience
+    SQL_DB_NAME: myapp
+
+# ----------------------------------------------------------
+# FUNCTIONS
+# ----------------------------------------------------------
+functions:
+
+  # ── HTTP API handler using SQL ─────────────────────────────
+  dbApi:
+    handler: src/handlers/db-api.handler
+    description: REST API backed by Azure SQL
+    timeout: 30
+    events:
+      - http:
+          path: api/data
+          methods: [GET, POST, PUT, DELETE]
+          authLevel: function
+
+  # ── Database migration runner ──────────────────────────────
+  # Triggered manually via HTTP (lock behind admin authLevel).
+  # Runs Flyway / Liquibase / custom SQL migration scripts.
+  runMigrations:
+    handler: src/handlers/migrate.run
+    description: Run database schema migrations
+    timeout: 300
+    events:
+      - http:
+          path: api/admin/migrate
+          methods: [POST]
+          authLevel: admin              # requires master host key
+
+  # ── Scheduled database maintenance ────────────────────────
+  # Example: archive old rows, update statistics, vacuum partitions.
+  dbMaintenance:
+    handler: src/handlers/maintenance.run
+    description: Periodic database maintenance tasks
+    timeout: 600
+    events:
+      - timer:
+          schedule: "0 0 3 * * 0"      # every Sunday at 03:00 UTC
+
+# ----------------------------------------------------------
+# ARM RESOURCES
+# ----------------------------------------------------------
+resources:
+  Resources:
+
+    # ================================================================
+    #  VIRTUAL NETWORK (required for private endpoint / VNet injection)
+    # ================================================================
+    VNet:
+      type: Microsoft.Network/virtualNetworks
+      apiVersion: "2023-05-01"
+      location: "[resourceGroup().location]"
+      properties:
+        addressSpace:
+          addressPrefixes:
+            - 10.0.0.0/16
+        subnets:
+          # Subnet for Azure Functions VNet integration (delegation required)
+          - name: functions-subnet
+            properties:
+              addressPrefix: 10.0.1.0/24
+              delegations:
+                - name: functionsDelegation
+                  properties:
+                    serviceName: Microsoft.Web/serverFarms
+          # Subnet for private endpoints (SQL, Key Vault, etc.)
+          - name: privateendpoints-subnet
+            properties:
+              addressPrefix: 10.0.2.0/24
+              privateEndpointNetworkPolicies: Disabled
+      tags:
+        Environment: ${self:provider.stage}
+
+    # ================================================================
+    #  SQL SERVER (logical server)
+    # ================================================================
+    # The logical server is a container for databases; it does NOT
+    # represent dedicated compute. Compute lives in each database.
+    SqlServer:
+      type: Microsoft.Sql/servers
+      apiVersion: "2022-05-01-preview"
+      location: "[resourceGroup().location]"
+      # System-assigned managed identity — assign DB roles to this identity
+      identity:
+        type: SystemAssigned
+      properties:
+        # ── Admin account ─────────────────────────────────────────
+        # Use a dedicated service principal or managed identity as admin
+        # to avoid shared password admin accounts.
+        administratorLogin: sqladmin
+        # administratorLoginPassword: resolved from Key Vault at deploy time
+        administratorLoginPassword: ${env:SQL_ADMIN_PASSWORD, ''}
+
+        # ── Azure AD / Entra ID admin ─────────────────────────────
+        # Allows AAD users/groups/managed identities to authenticate.
+        # Required if you want Managed Identity login for Functions.
+        administrators:
+          administratorType: ActiveDirectory
+          login: myapp-sql-admins            # AAD group name
+          sid: ${env:SQL_AAD_ADMIN_SID, '00000000-0000-0000-0000-000000000000'}
+          tenantId: ${env:AZURE_TENANT_ID, ''}
+          azureADOnlyAuthentication: false   # true = disable SQL auth entirely (AAD only)
+
+        # ── Connectivity ──────────────────────────────────────────
+        # Deny public access when using private endpoints (production).
+        publicNetworkAccess: Enabled        # Enabled | Disabled
+        # minimalTlsVersion: "1.2"
+        restrictOutboundNetworkAccess: Disabled
+
+      tags:
+        Environment: ${self:provider.stage}
+        Project: ${self:service}
+
+    # ================================================================
+    #  FIREWALL RULES
+    # ================================================================
+    # Only needed when publicNetworkAccess is Enabled.
+    # Remove all firewall rules and use private endpoint in production.
+
+    # Allow Azure services (Functions, App Service) to reach the server.
+    # This opens access to ALL Azure tenants — prefer private endpoints.
+    AllowAzureServices:
+      type: Microsoft.Sql/servers/firewallRules
+      apiVersion: "2022-05-01-preview"
+      name: "[concat(variables('sqlServerName'), '/AllowAllWindowsAzureIps')]"
+      dependsOn:
+        - SqlServer
+      properties:
+        startIpAddress: 0.0.0.0
+        endIpAddress: 0.0.0.0           # 0.0.0.0–0.0.0.0 is the special "Allow Azure" rule
+
+    # Example: allow a developer machine (dev/staging only)
+    # DevMachineAccess:
+    #   type: Microsoft.Sql/servers/firewallRules
+    #   name: "[concat(variables('sqlServerName'), '/DevMachine')]"
+    #   properties:
+    #     startIpAddress: 203.0.113.0
+    #     endIpAddress: 203.0.113.255
+
+    # ================================================================
+    #  DATABASE (Serverless tier — auto-pause when idle)
+    # ================================================================
+    SqlDatabase:
+      type: Microsoft.Sql/servers/databases
+      apiVersion: "2022-05-01-preview"
+      location: "[resourceGroup().location]"
+      name: "[concat(variables('sqlServerName'), '/myapp')]"
+      dependsOn:
+        - SqlServer
+      sku:
+        # ── vCore Serverless ──────────────────────────────────────
+        name: GP_S_Gen5_2               # General Purpose Serverless Gen5 2 vCores
+        tier: GeneralPurpose
+        family: Gen5
+        capacity: 2                     # max vCores; autoscales down to minCapacity
+        # ── DTU model (simpler) ───────────────────────────────────
+        # name: S2
+        # tier: Standard
+      properties:
+        collation: SQL_Latin1_General_CP1_CI_AS   # case-insensitive (default)
+        maxSizeBytes: 34359738368        # 32 GB; use -1 for Hyperscale (unlimited)
+
+        # ── Serverless auto-pause ─────────────────────────────────
+        # autoPauseDelay: minutes of inactivity before pausing (-1 = disabled)
+        # Resume is automatic on first connection (adds ~30s cold start).
+        autoPauseDelay: 60              # pause after 60 min idle (dev); use -1 for prod
+        minCapacity: 0.5                # minimum vCores when active (0.5 = cheapest)
+
+        # ── Zone redundancy ───────────────────────────────────────
+        # Available on Business Critical and Premium tiers.
+        # zoneRedundant: false
+
+        # ── Read scale-out ────────────────────────────────────────
+        # Route read-only connections to a replica (Business Critical / Hyperscale).
+        # readScale: Disabled           # Enabled | Disabled
+
+        # ── Backup / PITR ─────────────────────────────────────────
+        # backupStorageRedundancy: Local | Zone | Geo | GeoZone
+        backupStorageRedundancy: Geo    # geo-redundant backups (recommended)
+
+        # ── High availability ─────────────────────────────────────
+        highAvailabilityReplicaCount: 0 # 0 for GP; 1–4 for Business Critical
+
+        # ── Ledger (immutable audit log) ─────────────────────────
+        isLedgerOn: false               # true = tamper-evident ledger database (new DB only)
+
+        # ── Catalog collation ─────────────────────────────────────
+        catalogCollation: SQL_Latin1_General_CP1_CI_AS
+
+      tags:
+        Environment: ${self:provider.stage}
+
+    # ================================================================
+    #  TRANSPARENT DATA ENCRYPTION (TDE)
+    # ================================================================
+    # TDE encrypts data at rest. Enabled by default with service-managed keys.
+    # Use customer-managed keys (CMK) for regulatory compliance.
+    TDE:
+      type: Microsoft.Sql/servers/databases/transparentDataEncryption
+      apiVersion: "2022-05-01-preview"
+      name: "[concat(variables('sqlServerName'), '/myapp/current')]"
+      dependsOn:
+        - SqlDatabase
+      properties:
+        state: Enabled                  # Enabled | Disabled
+
+    # ================================================================
+    #  ADVANCED THREAT PROTECTION (Microsoft Defender for SQL)
+    # ================================================================
+    # Detects anomalous activities, SQL injection, brute-force attacks.
+    ThreatProtection:
+      type: Microsoft.Sql/servers/advancedThreatProtectionSettings
+      apiVersion: "2022-02-01-preview"
+      name: "[concat(variables('sqlServerName'), '/Default')]"
+      dependsOn:
+        - SqlServer
+      properties:
+        state: Enabled
+
+    # ================================================================
+    #  AUDITING (write audit logs to Storage Account)
+    # ================================================================
+    SqlAuditing:
+      type: Microsoft.Sql/servers/auditingSettings
+      apiVersion: "2022-05-01-preview"
+      name: "[concat(variables('sqlServerName'), '/default')]"
+      dependsOn:
+        - SqlServer
+      properties:
+        state: Enabled
+        isAzureMonitorTargetEnabled: true    # send to Log Analytics / Azure Monitor
+        # storageEndpoint: https://<storageaccount>.blob.core.windows.net/
+        # storageAccountAccessKey: ...
+        retentionDays: 90
+        auditActionsAndGroups:
+          - SUCCESSFUL_DATABASE_AUTHENTICATION_GROUP
+          - FAILED_DATABASE_AUTHENTICATION_GROUP
+          - BATCH_COMPLETED_GROUP
+
+    # ================================================================
+    #  PRIVATE ENDPOINT (production — disables public access)
+    # ================================================================
+    # Gives the SQL server a private IP in your VNet.
+    # Requires publicNetworkAccess: Disabled on the server.
+    SqlPrivateEndpoint:
+      type: Microsoft.Network/privateEndpoints
+      apiVersion: "2023-05-01"
+      location: "[resourceGroup().location]"
+      name: myapp-${self:provider.stage}-sql-pe
+      dependsOn:
+        - SqlServer
+        - VNet
+      properties:
+        subnet:
+          id: "[resourceId('Microsoft.Network/virtualNetworks/subnets', 'myapp-vnet', 'privateendpoints-subnet')]"
+        privateLinkServiceConnections:
+          - name: sql-connection
+            properties:
+              privateLinkServiceId: "[resourceId('Microsoft.Sql/servers', variables('sqlServerName'))]"
+              groupIds:
+                - sqlServer
+
+    # ── Private DNS Zone for SQL private endpoint ─────────────
+    # Ensures DNS resolves <server>.database.windows.net to private IP.
+    SqlPrivateDnsZone:
+      type: Microsoft.Network/privateDnsZones
+      apiVersion: "2020-06-01"
+      location: global
+      name: privatelink.database.windows.net
+
+    SqlPrivateDnsZoneLink:
+      type: Microsoft.Network/privateDnsZones/virtualNetworkLinks
+      apiVersion: "2020-06-01"
+      name: privatelink.database.windows.net/myapp-vnet-link
+      location: global
+      dependsOn:
+        - SqlPrivateDnsZone
+      properties:
+        virtualNetwork:
+          id: "[resourceId('Microsoft.Network/virtualNetworks', 'myapp-vnet')]"
+        registrationEnabled: false
+
+    SqlPrivateDnsZoneGroup:
+      type: Microsoft.Network/privateEndpoints/privateDnsZoneGroups
+      apiVersion: "2023-05-01"
+      name: myapp-${self:provider.stage}-sql-pe/default
+      dependsOn:
+        - SqlPrivateEndpoint
+        - SqlPrivateDnsZone
+      properties:
+        privateDnsZoneConfigs:
+          - name: config
+            properties:
+              privateDnsZoneId: "[resourceId('Microsoft.Network/privateDnsZones', 'privatelink.database.windows.net')]"
+
+    # ================================================================
+    #  ELASTIC POOL (alternative to single database)
+    # ================================================================
+    # Uncomment to use an elastic pool instead of dedicated DB resources.
+    # Add databases to the pool by setting elasticPoolId on the database.
+    #
+    # ElasticPool:
+    #   type: Microsoft.Sql/servers/elasticPools
+    #   apiVersion: "2022-05-01-preview"
+    #   location: "[resourceGroup().location]"
+    #   name: "[concat(variables('sqlServerName'), '/myapp-pool')]"
+    #   sku:
+    #     name: StandardPool
+    #     tier: Standard
+    #     capacity: 100                 # total pool DTUs
+    #   properties:
+    #     maxSizeBytes: 107374182400    # 100 GB pool storage
+    #     perDatabaseSettings:
+    #       minCapacity: 0
+    #       maxCapacity: 100
+
+    # ================================================================
+    #  METRIC ALERTS
+    # ================================================================
+    # Alert when CPU exceeds 80% for 5 minutes.
+    HighCpuAlert:
+      type: Microsoft.Insights/metricAlerts
+      apiVersion: "2018-03-01"
+      location: global
+      dependsOn:
+        - SqlDatabase
+      properties:
+        description: Azure SQL CPU usage is high
+        severity: 2
+        enabled: true
+        scopes:
+          - "[resourceId('Microsoft.Sql/servers/databases', variables('sqlServerName'), 'myapp')]"
+        evaluationFrequency: PT1M
+        windowSize: PT5M
+        criteria:
+          odataType: Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria
+          allOf:
+            - name: HighCpu
+              metricName: cpu_percent
+              metricNamespace: Microsoft.Sql/servers/databases
+              operator: GreaterThan
+              threshold: 80
+              timeAggregation: Average
+
+    # Alert when DTU/vCore consumption hits 90%.
+    HighDtuAlert:
+      type: Microsoft.Insights/metricAlerts
+      apiVersion: "2018-03-01"
+      location: global
+      dependsOn:
+        - SqlDatabase
+      properties:
+        description: Azure SQL DTU consumption is high
+        severity: 2
+        enabled: true
+        scopes:
+          - "[resourceId('Microsoft.Sql/servers/databases', variables('sqlServerName'), 'myapp')]"
+        evaluationFrequency: PT5M
+        windowSize: PT15M
+        criteria:
+          odataType: Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria
+          allOf:
+            - name: HighDtu
+              metricName: dtu_consumption_percent
+              metricNamespace: Microsoft.Sql/servers/databases
+              operator: GreaterThan
+              threshold: 90
+              timeAggregation: Average
+
+    # Alert on failed connections (could indicate credential or firewall issues)
+    FailedConnectionsAlert:
+      type: Microsoft.Insights/metricAlerts
+      apiVersion: "2018-03-01"
+      location: global
+      dependsOn:
+        - SqlDatabase
+      properties:
+        description: Azure SQL failed connection attempts detected
+        severity: 1
+        enabled: true
+        scopes:
+          - "[resourceId('Microsoft.Sql/servers/databases', variables('sqlServerName'), 'myapp')]"
+        evaluationFrequency: PT1M
+        windowSize: PT5M
+        criteria:
+          odataType: Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria
+          allOf:
+            - name: FailedConnections
+              metricName: connection_failed
+              metricNamespace: Microsoft.Sql/servers/databases
+              operator: GreaterThan
+              threshold: 5
+              timeAggregation: Total
+
+  # ── ARM variables ──────────────────────────────────────────
+  variables:
+    sqlServerName: myapp-${self:provider.stage}-sql
+
+# ----------------------------------------------------------
+# OUTPUTS
+# ----------------------------------------------------------
+# These are exposed as ARM outputs and can be read by other stacks
+# or printed after deployment.
+outputs:
+  SqlServerFqdn:
+    value: "[reference(resourceId('Microsoft.Sql/servers', variables('sqlServerName'))).fullyQualifiedDomainName]"
+    description: Fully-qualified domain name of the SQL server
+  SqlDatabaseId:
+    value: "[resourceId('Microsoft.Sql/servers/databases', variables('sqlServerName'), 'myapp')]"
+    description: Resource ID of the database
+
+# ----------------------------------------------------------
+# NOTES
+# ----------------------------------------------------------
+# Managed Identity login (grant access in SQL after deploy):
+#   CREATE USER [myapp-functions-dev] FROM EXTERNAL PROVIDER;
+#   ALTER ROLE db_datareader ADD MEMBER [myapp-functions-dev];
+#   ALTER ROLE db_datawriter ADD MEMBER [myapp-functions-dev];
+#   -- Replace [myapp-functions-dev] with the Function App's system-assigned identity name
+#
+# Connection string with Managed Identity (no password in config):
+#   Server=tcp:myapp-dev-sql.database.windows.net,1433;
+#   Initial Catalog=myapp;Authentication=Active Directory Managed Identity;Encrypt=True;
+#
+# Connection pooling from Azure Functions (important for Consumption plan):
+#   Use a connection pool (e.g. node-mssql pool or pg pool) at module level,
+#   NOT inside the function handler. Azure Functions reuses the process across
+#   warm invocations — module-level singletons persist and reduce connection churn.
+#
+# Auto-pause cold start:
+#   With autoPauseDelay set, the first connection after idle takes ~10–30s.
+#   For production, set autoPauseDelay: -1 (disabled) or use Premium tier.
+#
+# Schema migrations:
+#   Recommended tools: Flyway, Liquibase, golang-migrate, Prisma Migrate.
+#   Run via the runMigrations function (admin HTTP trigger) or as a
+#   CI/CD pipeline step before deploying function code.

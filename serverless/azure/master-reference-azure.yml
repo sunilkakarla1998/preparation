@@ -1,0 +1,728 @@
+# ==============================================================
+# master-reference-azure.yml — Complete Azure Services Reference
+# ==============================================================
+# One file showing how Azure Functions, Service Bus, and SQL
+# wire together in a real production serverless application.
+#
+# ARCHITECTURE OVERVIEW:
+#
+#   Browser / Client
+#       │
+#       ▼
+#   Azure API Management (APIM)  ←── optional API gateway layer
+#       │
+#       ▼
+#   Azure Functions (HTTP Trigger)   ←── REST API handlers
+#       │
+#   ┌───┴──────────────────────────────────────┐
+#   ▼                                          ▼
+# Azure SQL (via private endpoint)     Azure Service Bus
+# (users, orders, sessions)            (async event bus)
+#                                          │
+#                               ┌──────────┼──────────┐
+#                               ▼          ▼          ▼
+#                          Functions  Functions  Functions
+#                          (queue      (topic     (DLQ
+#                          consumer)   sub)       processor)
+#
+#   Additional flows:
+#   Functions → Blob Storage  (file upload / output binding)
+#   Timer Trigger → Functions (cron: DB maintenance, report gen)
+#   Functions → Key Vault     (fetch secrets at runtime)
+#   Azure Monitor → Alerts    (DLQ depth, CPU, failed connections)
+#
+# DEPLOY ORDER (dependencies):
+#   1. Key Vault         (secrets store)
+#   2. VNet              (networking — private endpoints)
+#   3. Storage Account   (Functions runtime requirement)
+#   4. SQL Server + DB   (data layer)
+#   5. Service Bus       (messaging layer)
+#   6. App Service Plan  (Premium only)
+#   7. Function App      (compute)
+#   8. Private Endpoints (lock down SQL + SB to VNet)
+#   9. APIM              (API gateway — optional)
+#   10. Alerts           (monitoring)
+#
+# PLUGIN REQUIRED:
+#   serverless-azure-functions  (npm install --save-dev serverless-azure-functions)
+#
+# Deploy:  serverless deploy --config azure/master-reference-azure.yml --stage dev
+# Remove:  serverless remove  --config azure/master-reference-azure.yml --stage dev
+# ==============================================================
+
+service: myapp
+
+# ----------------------------------------------------------
+# PLUGIN
+# ----------------------------------------------------------
+plugins:
+  - serverless-azure-functions
+
+# ----------------------------------------------------------
+# PROVIDER
+# ----------------------------------------------------------
+provider:
+  name: azure
+  region: eastus                          # East US | West Europe | Southeast Asia | etc.
+  stage: ${opt:stage, 'dev'}
+  runtime: nodejs18                       # nodejs18 | python3.10 | dotnet6 | java11
+  os: linux
+
+  # ── Hosting plan ──────────────────────────────────────────
+  # consumption  — scale to zero, pay per execution (dev/staging)
+  # premium      — pre-warmed, VNet, unlimited timeout (production)
+  type: consumption
+  # For Premium plan, uncomment:
+  # type: premium
+  # plan:
+  #   name: myapp-${self:provider.stage}-plan
+  #   sku:
+  #     tier: ElasticPremium
+  #     name: EP1                         # EP1 (1 vCPU, 3.5 GB) | EP2 | EP3
+  #   maximumElasticWorkerCount: 20
+
+  # ── Resource Group ────────────────────────────────────────
+  resourceGroup: myapp-${self:provider.stage}-rg
+
+  # ── Storage Account (required by Functions runtime) ───────
+  storageAccount:
+    name: myapp${self:provider.stage}sa   # globally unique, 3–24 chars, lowercase
+    kind: StorageV2
+    sku:
+      name: Standard_LRS                  # Standard_LRS | Standard_GRS
+    allowBlobPublicAccess: false
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: TLS1_2
+
+  # ── Application Insights (logs, traces, live metrics) ─────
+  appInsights:
+    name: myapp-${self:provider.stage}-insights
+
+  # ── Environment variables / App Settings ──────────────────
+  # Injected into every function as process.env.*
+  # Use Key Vault references (@Microsoft.KeyVault(...)) for secrets in production.
+  environment:
+    STAGE: ${self:provider.stage}
+    APP_NAME: ${self:service}
+
+    # ── SQL connection ─────────────────────────────────────
+    # Option A (SQL Auth): full connection string from Key Vault
+    SQL_CONNECTION_STRING: "@Microsoft.KeyVault(VaultName=myapp-${self:provider.stage}-kv;SecretName=sql-connection-string)"
+    SQL_DB_NAME: myapp
+
+    # ── Service Bus connection ─────────────────────────────
+    SERVICEBUS_LISTEN_CONNECTION: "@Microsoft.KeyVault(VaultName=myapp-${self:provider.stage}-kv;SecretName=sb-listen-connection)"
+    SERVICEBUS_SEND_CONNECTION: "@Microsoft.KeyVault(VaultName=myapp-${self:provider.stage}-kv;SecretName=sb-send-connection)"
+
+    # ── Storage ────────────────────────────────────────────
+    STORAGE_CONNECTION: "@Microsoft.KeyVault(VaultName=myapp-${self:provider.stage}-kv;SecretName=storage-connection)"
+
+    # ── Application settings ───────────────────────────────
+    ORDERS_QUEUE: orders-queue-${self:provider.stage}
+    EVENTS_TOPIC: events-topic-${self:provider.stage}
+    UPLOADS_CONTAINER: uploads
+
+  # ── VNet integration (Premium plan only) ──────────────────
+  # Required to reach SQL and Service Bus over private endpoints.
+  # vnet:
+  #   name: myapp-vnet
+  #   subnetName: functions-subnet
+
+# ----------------------------------------------------------
+# FUNCTIONS
+# ----------------------------------------------------------
+functions:
+
+  # ================================================================
+  #  HTTP TRIGGERS — REST API
+  # ================================================================
+
+  # ── Users API ─────────────────────────────────────────────
+  users:
+    handler: src/handlers/users.handler
+    description: Users CRUD API
+    timeout: 30
+    events:
+      - http:
+          path: api/users
+          methods: [GET, POST]
+          authLevel: function
+      - http:
+          path: api/users/{id}
+          methods: [GET, PUT, DELETE]
+          authLevel: function
+
+  # ── Orders API ────────────────────────────────────────────
+  orders:
+    handler: src/handlers/orders.handler
+    description: Orders API — creates orders and publishes events to Service Bus
+    timeout: 30
+    events:
+      - http:
+          path: api/orders
+          methods: [GET, POST]
+          authLevel: function
+      - http:
+          path: api/orders/{id}
+          methods: [GET, PUT]
+          authLevel: function
+
+  # ── Health check ──────────────────────────────────────────
+  healthCheck:
+    handler: src/handlers/health.handler
+    description: Liveness probe
+    events:
+      - http:
+          path: api/health
+          methods: [GET]
+          authLevel: anonymous
+
+  # ── Admin: run DB migrations ──────────────────────────────
+  runMigrations:
+    handler: src/handlers/migrate.run
+    description: Run SQL schema migrations (protected endpoint)
+    timeout: 300
+    events:
+      - http:
+          path: api/admin/migrate
+          methods: [POST]
+          authLevel: admin
+
+  # ================================================================
+  #  SERVICE BUS TRIGGERS — async consumers
+  # ================================================================
+
+  # ── Queue consumer: orders ────────────────────────────────
+  processOrdersQueue:
+    handler: src/handlers/orders-queue.process
+    description: Process order messages from Service Bus queue
+    timeout: 300
+    events:
+      - serviceBus:
+          queueName: orders-queue-${self:provider.stage}
+          connection: SERVICEBUS_LISTEN_CONNECTION
+          isSessionsEnabled: false
+
+  # ── Topic subscription: order events → downstream processing
+  processOrderEvents:
+    handler: src/handlers/order-events.process
+    description: Process order events from Service Bus topic
+    timeout: 300
+    events:
+      - serviceBus:
+          topicName: events-topic-${self:provider.stage}
+          subscriptionName: orders-processing-sub
+          connection: SERVICEBUS_LISTEN_CONNECTION
+          isSessionsEnabled: false
+
+  # ── Topic subscription: notifications ─────────────────────
+  sendNotifications:
+    handler: src/handlers/notifications.send
+    description: Send user notifications triggered by topic events
+    timeout: 60
+    events:
+      - serviceBus:
+          topicName: events-topic-${self:provider.stage}
+          subscriptionName: notifications-sub
+          connection: SERVICEBUS_LISTEN_CONNECTION
+          isSessionsEnabled: false
+
+  # ── DLQ monitor: check and alert on dead-lettered messages ─
+  processDLQ:
+    handler: src/handlers/dlq.process
+    description: Inspect and alert on dead-lettered messages
+    timeout: 120
+    events:
+      - timer:
+          schedule: "0 */15 * * * *"   # every 15 minutes
+
+  # ================================================================
+  #  BLOB TRIGGER
+  # ================================================================
+
+  # ── Process uploaded files ────────────────────────────────
+  processUpload:
+    handler: src/handlers/blob-upload.process
+    description: Process files uploaded to blob storage
+    timeout: 300
+    events:
+      - blob:
+          path: uploads/{name}
+          connection: STORAGE_CONNECTION
+          source: EventGrid
+
+  # ================================================================
+  #  TIMER TRIGGERS — scheduled jobs
+  # ================================================================
+
+  # ── Nightly data aggregation ──────────────────────────────
+  nightlyAggregation:
+    handler: src/handlers/aggregation.run
+    description: Aggregate daily metrics into summary tables
+    timeout: 600
+    events:
+      - timer:
+          schedule: "0 0 2 * * *"     # every night at 02:00 UTC
+
+  # ── Database maintenance ──────────────────────────────────
+  dbMaintenance:
+    handler: src/handlers/maintenance.run
+    description: Weekly DB maintenance (index rebuild, old row archive)
+    timeout: 600
+    events:
+      - timer:
+          schedule: "0 0 3 * * 0"     # every Sunday at 03:00 UTC
+
+# ----------------------------------------------------------
+# ARM RESOURCES
+# ----------------------------------------------------------
+resources:
+  Resources:
+
+    # ================================================================
+    #  KEY VAULT
+    # ================================================================
+    # Central secret store. Store all connection strings, passwords,
+    # API keys here. Reference them in app settings using the
+    # @Microsoft.KeyVault(...) syntax.
+    KeyVault:
+      type: Microsoft.KeyVault/vaults
+      apiVersion: "2023-07-01"
+      location: "[resourceGroup().location]"
+      properties:
+        sku:
+          family: A
+          name: standard                 # standard | premium (HSM-backed)
+        tenantId: "[subscription().tenantId]"
+        enableRbacAuthorization: true    # use Azure RBAC instead of access policies
+        enableSoftDelete: true
+        softDeleteRetentionInDays: 90
+        enablePurgeProtection: true      # prevents permanent deletion; required for BYOK
+        publicNetworkAccess: Enabled     # lock down via private endpoint in production
+        networkAcls:
+          bypass: AzureServices
+          defaultAction: Allow           # change to Deny with ipRules/virtualNetworkRules in prod
+      tags:
+        Environment: ${self:provider.stage}
+
+    # ================================================================
+    #  VIRTUAL NETWORK
+    # ================================================================
+    VNet:
+      type: Microsoft.Network/virtualNetworks
+      apiVersion: "2023-05-01"
+      location: "[resourceGroup().location]"
+      properties:
+        addressSpace:
+          addressPrefixes:
+            - 10.0.0.0/16
+        subnets:
+          # Functions subnet — must have a delegation for VNet integration
+          - name: functions-subnet
+            properties:
+              addressPrefix: 10.0.1.0/24
+              delegations:
+                - name: functionsDelegation
+                  properties:
+                    serviceName: Microsoft.Web/serverFarms
+          # Private endpoints subnet
+          - name: privateendpoints-subnet
+            properties:
+              addressPrefix: 10.0.2.0/24
+              privateEndpointNetworkPolicies: Disabled
+      tags:
+        Environment: ${self:provider.stage}
+
+    # ================================================================
+    #  SQL SERVER + DATABASE
+    # ================================================================
+    SqlServer:
+      type: Microsoft.Sql/servers
+      apiVersion: "2022-05-01-preview"
+      location: "[resourceGroup().location]"
+      identity:
+        type: SystemAssigned
+      properties:
+        administratorLogin: sqladmin
+        administratorLoginPassword: ${env:SQL_ADMIN_PASSWORD, ''}
+        administrators:
+          administratorType: ActiveDirectory
+          login: myapp-sql-admins
+          sid: ${env:SQL_AAD_ADMIN_SID, '00000000-0000-0000-0000-000000000000'}
+          tenantId: ${env:AZURE_TENANT_ID, ''}
+          azureADOnlyAuthentication: false
+        publicNetworkAccess: Disabled    # blocked; access via private endpoint only
+        minimalTlsVersion: "1.2"
+      tags:
+        Environment: ${self:provider.stage}
+
+    # Allow Azure services (keeps Functions on Consumption accessible)
+    AllowAzureServices:
+      type: Microsoft.Sql/servers/firewallRules
+      apiVersion: "2022-05-01-preview"
+      name: "[concat(variables('sqlServerName'), '/AllowAllWindowsAzureIps')]"
+      dependsOn:
+        - SqlServer
+      properties:
+        startIpAddress: 0.0.0.0
+        endIpAddress: 0.0.0.0
+
+    SqlDatabase:
+      type: Microsoft.Sql/servers/databases
+      apiVersion: "2022-05-01-preview"
+      location: "[resourceGroup().location]"
+      name: "[concat(variables('sqlServerName'), '/myapp')]"
+      dependsOn:
+        - SqlServer
+      sku:
+        name: GP_S_Gen5_2               # Serverless General Purpose, 2 vCores max
+        tier: GeneralPurpose
+        family: Gen5
+        capacity: 2
+      properties:
+        collation: SQL_Latin1_General_CP1_CI_AS
+        maxSizeBytes: 34359738368       # 32 GB
+        autoPauseDelay: -1              # -1 = never pause (production); 60+ = dev
+        minCapacity: 0.5
+        backupStorageRedundancy: Geo
+      tags:
+        Environment: ${self:provider.stage}
+
+    TDE:
+      type: Microsoft.Sql/servers/databases/transparentDataEncryption
+      apiVersion: "2022-05-01-preview"
+      name: "[concat(variables('sqlServerName'), '/myapp/current')]"
+      dependsOn:
+        - SqlDatabase
+      properties:
+        state: Enabled
+
+    ThreatProtection:
+      type: Microsoft.Sql/servers/advancedThreatProtectionSettings
+      apiVersion: "2022-02-01-preview"
+      name: "[concat(variables('sqlServerName'), '/Default')]"
+      dependsOn:
+        - SqlServer
+      properties:
+        state: Enabled
+
+    # ================================================================
+    #  SERVICE BUS NAMESPACE + QUEUE + TOPIC + SUBSCRIPTIONS
+    # ================================================================
+    ServiceBusNamespace:
+      type: Microsoft.ServiceBus/namespaces
+      apiVersion: "2022-10-01-preview"
+      location: "[resourceGroup().location]"
+      sku:
+        name: Standard
+        tier: Standard
+      properties:
+        minimumTlsVersion: "1.2"
+        publicNetworkAccess: Enabled
+      tags:
+        Environment: ${self:provider.stage}
+
+    # Orders queue (point-to-point)
+    OrdersQueue:
+      type: Microsoft.ServiceBus/namespaces/queues
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('sbNamespaceName'), '/orders-queue-${self:provider.stage}')]"
+      dependsOn:
+        - ServiceBusNamespace
+      properties:
+        defaultMessageTimeToLive: P14D
+        lockDuration: PT5M
+        maxDeliveryCount: 10
+        maxMessageSizeInKilobytes: 256
+        requiresDuplicateDetection: false
+        requiresSession: false
+        deadLetteringOnMessageExpiration: true
+        enableBatchedOperations: true
+        enablePartitioning: false
+
+    # Events topic (publish/subscribe)
+    EventsTopic:
+      type: Microsoft.ServiceBus/namespaces/topics
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('sbNamespaceName'), '/events-topic-${self:provider.stage}')]"
+      dependsOn:
+        - ServiceBusNamespace
+      properties:
+        defaultMessageTimeToLive: P14D
+        maxMessageSizeInKilobytes: 256
+        requiresDuplicateDetection: false
+        enableBatchedOperations: true
+        enablePartitioning: false
+        supportOrdering: false
+
+    # Order processing subscription
+    OrdersProcessingSub:
+      type: Microsoft.ServiceBus/namespaces/topics/subscriptions
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('sbNamespaceName'), '/events-topic-${self:provider.stage}/orders-processing-sub')]"
+      dependsOn:
+        - EventsTopic
+      properties:
+        lockDuration: PT5M
+        maxDeliveryCount: 10
+        defaultMessageTimeToLive: P14D
+        deadLetteringOnMessageExpiration: true
+        enableBatchedOperations: true
+        requiresSession: false
+
+    OrdersProcessingFilter:
+      type: Microsoft.ServiceBus/namespaces/topics/subscriptions/rules
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('sbNamespaceName'), '/events-topic-${self:provider.stage}/orders-processing-sub/orders-filter')]"
+      dependsOn:
+        - OrdersProcessingSub
+      properties:
+        filterType: SqlFilter
+        sqlFilter:
+          sqlExpression: "eventType IN ('ORDER_PLACED', 'ORDER_UPDATED', 'ORDER_CANCELLED')"
+
+    # Notifications subscription
+    NotificationsSub:
+      type: Microsoft.ServiceBus/namespaces/topics/subscriptions
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('sbNamespaceName'), '/events-topic-${self:provider.stage}/notifications-sub')]"
+      dependsOn:
+        - EventsTopic
+      properties:
+        lockDuration: PT2M
+        maxDeliveryCount: 5
+        defaultMessageTimeToLive: P1D
+        deadLetteringOnMessageExpiration: true
+        enableBatchedOperations: true
+        requiresSession: false
+
+    # SAS policies (least privilege)
+    SbSendPolicy:
+      type: Microsoft.ServiceBus/namespaces/AuthorizationRules
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('sbNamespaceName'), '/send-policy')]"
+      dependsOn:
+        - ServiceBusNamespace
+      properties:
+        rights: [Send]
+
+    SbListenPolicy:
+      type: Microsoft.ServiceBus/namespaces/AuthorizationRules
+      apiVersion: "2022-10-01-preview"
+      name: "[concat(variables('sbNamespaceName'), '/listen-policy')]"
+      dependsOn:
+        - ServiceBusNamespace
+      properties:
+        rights: [Listen]
+
+    # ================================================================
+    #  PRIVATE ENDPOINTS (production — locks down SQL and SB to VNet)
+    # ================================================================
+
+    # SQL private endpoint
+    SqlPrivateEndpoint:
+      type: Microsoft.Network/privateEndpoints
+      apiVersion: "2023-05-01"
+      location: "[resourceGroup().location]"
+      name: myapp-${self:provider.stage}-sql-pe
+      dependsOn:
+        - SqlServer
+        - VNet
+      properties:
+        subnet:
+          id: "[resourceId('Microsoft.Network/virtualNetworks/subnets', 'myapp-vnet', 'privateendpoints-subnet')]"
+        privateLinkServiceConnections:
+          - name: sql-connection
+            properties:
+              privateLinkServiceId: "[resourceId('Microsoft.Sql/servers', variables('sqlServerName'))]"
+              groupIds: [sqlServer]
+
+    SqlPrivateDnsZone:
+      type: Microsoft.Network/privateDnsZones
+      apiVersion: "2020-06-01"
+      location: global
+      name: privatelink.database.windows.net
+
+    SqlPrivateDnsZoneGroup:
+      type: Microsoft.Network/privateEndpoints/privateDnsZoneGroups
+      apiVersion: "2023-05-01"
+      name: myapp-${self:provider.stage}-sql-pe/default
+      dependsOn:
+        - SqlPrivateEndpoint
+        - SqlPrivateDnsZone
+      properties:
+        privateDnsZoneConfigs:
+          - name: config
+            properties:
+              privateDnsZoneId: "[resourceId('Microsoft.Network/privateDnsZones', 'privatelink.database.windows.net')]"
+
+    # Service Bus private endpoint
+    SbPrivateEndpoint:
+      type: Microsoft.Network/privateEndpoints
+      apiVersion: "2023-05-01"
+      location: "[resourceGroup().location]"
+      name: myapp-${self:provider.stage}-sb-pe
+      dependsOn:
+        - ServiceBusNamespace
+        - VNet
+      properties:
+        subnet:
+          id: "[resourceId('Microsoft.Network/virtualNetworks/subnets', 'myapp-vnet', 'privateendpoints-subnet')]"
+        privateLinkServiceConnections:
+          - name: sb-connection
+            properties:
+              privateLinkServiceId: "[resourceId('Microsoft.ServiceBus/namespaces', variables('sbNamespaceName'))]"
+              groupIds: [namespace]
+
+    SbPrivateDnsZone:
+      type: Microsoft.Network/privateDnsZones
+      apiVersion: "2020-06-01"
+      location: global
+      name: privatelink.servicebus.windows.net
+
+    SbPrivateDnsZoneGroup:
+      type: Microsoft.Network/privateEndpoints/privateDnsZoneGroups
+      apiVersion: "2023-05-01"
+      name: myapp-${self:provider.stage}-sb-pe/default
+      dependsOn:
+        - SbPrivateEndpoint
+        - SbPrivateDnsZone
+      properties:
+        privateDnsZoneConfigs:
+          - name: config
+            properties:
+              privateDnsZoneId: "[resourceId('Microsoft.Network/privateDnsZones', 'privatelink.servicebus.windows.net')]"
+
+    # ================================================================
+    #  METRIC ALERTS
+    # ================================================================
+
+    # Service Bus DLQ depth alert
+    DLQAlert:
+      type: Microsoft.Insights/metricAlerts
+      apiVersion: "2018-03-01"
+      location: global
+      dependsOn:
+        - OrdersQueue
+      properties:
+        description: Orders queue has dead-lettered messages
+        severity: 2
+        enabled: true
+        scopes:
+          - "[resourceId('Microsoft.ServiceBus/namespaces', variables('sbNamespaceName'))]"
+        evaluationFrequency: PT5M
+        windowSize: PT5M
+        criteria:
+          odataType: Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria
+          allOf:
+            - name: DLQDepth
+              metricName: DeadletteredMessages
+              metricNamespace: Microsoft.ServiceBus/namespaces
+              operator: GreaterThanOrEqual
+              threshold: 1
+              timeAggregation: Maximum
+              dimensions:
+                - name: EntityName
+                  operator: Include
+                  values:
+                    - orders-queue-${self:provider.stage}
+
+    # SQL CPU alert
+    SqlHighCpuAlert:
+      type: Microsoft.Insights/metricAlerts
+      apiVersion: "2018-03-01"
+      location: global
+      dependsOn:
+        - SqlDatabase
+      properties:
+        description: Azure SQL CPU usage is high
+        severity: 2
+        enabled: true
+        scopes:
+          - "[resourceId('Microsoft.Sql/servers/databases', variables('sqlServerName'), 'myapp')]"
+        evaluationFrequency: PT1M
+        windowSize: PT5M
+        criteria:
+          odataType: Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria
+          allOf:
+            - name: HighCpu
+              metricName: cpu_percent
+              metricNamespace: Microsoft.Sql/servers/databases
+              operator: GreaterThan
+              threshold: 80
+              timeAggregation: Average
+
+  # ── ARM template variables ─────────────────────────────────
+  variables:
+    sqlServerName: myapp-${self:provider.stage}-sql
+    sbNamespaceName: myapp-${self:provider.stage}-sb
+    kvName: myapp-${self:provider.stage}-kv
+
+# ----------------------------------------------------------
+# OUTPUTS
+# ----------------------------------------------------------
+outputs:
+  SqlServerFqdn:
+    value: "[reference(resourceId('Microsoft.Sql/servers', variables('sqlServerName'))).fullyQualifiedDomainName]"
+    description: SQL Server FQDN
+  ServiceBusNamespaceFqdn:
+    value: "[concat(variables('sbNamespaceName'), '.servicebus.windows.net')]"
+    description: Service Bus namespace FQDN
+  KeyVaultUri:
+    value: "[reference(resourceId('Microsoft.KeyVault/vaults', variables('kvName'))).vaultUri]"
+    description: Key Vault URI
+
+# ----------------------------------------------------------
+# PACKAGE
+# ----------------------------------------------------------
+package:
+  patterns:
+    - "!.git/**"
+    - "!.github/**"
+    - "!test/**"
+    - "!coverage/**"
+    - "!**/*.test.js"
+    - "!**/*.spec.js"
+    - "!*.md"
+    - "!.env*"
+    - "!node_modules/.cache/**"
+    - "!node_modules/aws-sdk/**"
+
+# ----------------------------------------------------------
+# INDIVIDUAL SERVICE FILE REFERENCES
+# ----------------------------------------------------------
+# For split-stack deployments, deploy each concern independently:
+#
+#   serverless deploy --config azure/serverless-azure-sql.yml        --stage prod
+#   serverless deploy --config azure/serverless-azure-servicebus.yml --stage prod
+#   serverless deploy --config azure/serverless-azure-functions.yml  --stage prod
+#
+# This master file deploys ALL resources in a single stack.
+# For large teams, prefer the split approach to avoid blast radius.
+#
+# ----------------------------------------------------------
+# USEFUL CLI COMMANDS
+# ----------------------------------------------------------
+#   serverless deploy --stage dev                          — deploy full stack
+#   serverless deploy function -f orders --stage dev       — deploy single function
+#   serverless invoke -f healthCheck --stage dev           — invoke directly
+#   serverless logs   -f processOrdersQueue --stage dev    — tail function logs
+#   serverless info   --stage dev                          — list endpoints + resources
+#   serverless remove --stage dev                          — destroy all resources
+#
+# ----------------------------------------------------------
+# MANAGED IDENTITY SETUP (post-deploy SQL access)
+# ----------------------------------------------------------
+# Run once after first deploy to grant Functions identity access to SQL:
+#
+#   -- In Azure SQL (run as AAD admin):
+#   CREATE USER [myapp-dev] FROM EXTERNAL PROVIDER;
+#   ALTER ROLE db_datareader ADD MEMBER [myapp-dev];
+#   ALTER ROLE db_datawriter ADD MEMBER [myapp-dev];
+#   -- 'myapp-dev' = Function App name (service + stage)
+#
+# Connection string for Managed Identity (no password):
+#   Server=tcp:myapp-dev-sql.database.windows.net,1433;
+#   Initial Catalog=myapp;
+#   Authentication=Active Directory Managed Identity;
+#   Encrypt=True;

@@ -36,6 +36,14 @@ const validateReq = (schema) => {
     }
 }
 
+//abortEarly : true 
+// Joi validates all fields and gives you all errors
+// allowUnknown: true
+// Can pass extra parameters without any error or validation 
+//  stripUnknown: true
+// Can only allow params in schema even if req.body has extra parameters 
+
+
 app.post('/validate', validateReq(registrationSchema),  (req, res) => {
     res.send('Validated successfully'); 
 }); 

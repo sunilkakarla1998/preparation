@@ -1,0 +1,463 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CloudFormation template — AWS DynamoDB: complete production reference.
+  Covers a table with composite key, GSIs, streams, TTL, auto-scaling,
+  point-in-time recovery, encryption, contributor insights, and alarms.
+
+# ==============================================================
+# DEPLOY
+#   aws cloudformation deploy \
+#     --template-file cloudformation/cloudformation-dynamodb.yml \
+#     --stack-name myapp-dynamodb-dev \
+#     --parameter-overrides Stage=dev AppName=myapp \
+#     --region ap-south-1
+#
+# DELETE
+#   aws cloudformation delete-stack \
+#     --stack-name myapp-dynamodb-dev \
+#     --region ap-south-1
+# ==============================================================
+
+Parameters:
+
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+
+  AppName:
+    Type: String
+    Default: myapp
+
+  BillingMode:
+    Type: String
+    Default: PAY_PER_REQUEST
+    AllowedValues: [PAY_PER_REQUEST, PROVISIONED]
+    Description: >
+      PAY_PER_REQUEST (on-demand): no capacity planning, scales instantly,
+      pay per read/write unit. Best for unpredictable or spiky traffic.
+      PROVISIONED: you specify read/write capacity units. Cheaper for
+      predictable sustained traffic. Pair with auto-scaling (see below).
+
+  ReadCapacityUnits:
+    Type: Number
+    Default: 5
+    Description: Provisioned read capacity (only used when BillingMode=PROVISIONED)
+
+  WriteCapacityUnits:
+    Type: Number
+    Default: 5
+    Description: Provisioned write capacity (only used when BillingMode=PROVISIONED)
+
+  EnableStreams:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Enable DynamoDB Streams — captures item-level changes in real time.
+      Required for: Lambda triggers, cross-region replication, audit logs.
+
+  EnableTTL:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Enable TTL (Time-To-Live). Items with an expiresAt attribute (Unix
+      epoch Number) are automatically deleted by DynamoDB after that time.
+      Deletion happens within ~48 hours of the TTL timestamp passing.
+
+  EnablePITR:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Enable Point-in-Time Recovery. Lets you restore the table to any
+      second in the last 35 days. ~0.2 $/GB/month extra cost. Always
+      enable in production.
+
+  EnableAutoScaling:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Enable Application Auto Scaling for PROVISIONED billing mode.
+      Adjusts read/write capacity up/down based on utilisation target.
+
+Conditions:
+  IsProd:               !Equals [!Ref Stage, prod]
+  IsProvisioned:        !Equals [!Ref BillingMode, PROVISIONED]
+  UseStreams:           !Equals [!Ref EnableStreams, "true"]
+  UseTTL:              !Equals [!Ref EnableTTL, "true"]
+  UsePITR:             !Equals [!Ref EnablePITR, "true"]
+  UseAutoScaling:      !And
+    - !Equals [!Ref EnableAutoScaling, "true"]
+    - !Equals [!Ref BillingMode, PROVISIONED]
+
+Mappings:
+  StageConfig:
+    dev:
+      AlarmReadThreshold: 80
+      AlarmWriteThreshold: 80
+      AlarmSystemErrorThreshold: 1
+    staging:
+      AlarmReadThreshold: 70
+      AlarmWriteThreshold: 70
+      AlarmSystemErrorThreshold: 1
+    prod:
+      AlarmReadThreshold: 60        # alarm at 60% utilisation in prod — act before throttling
+      AlarmWriteThreshold: 60
+      AlarmSystemErrorThreshold: 1
+
+
+# ==============================================================
+# RESOURCES
+# ==============================================================
+Resources:
+
+  # ============================================================
+  # 1. ORDERS TABLE
+  # ============================================================
+  # Data model:
+  #   PK: orderId  (HASH)  — unique order identifier
+  #   SK: createdAt (RANGE) — ISO timestamp for sort + range queries
+  #
+  # Access patterns covered:
+  #   GetItem   → orderId + createdAt            (direct lookup)
+  #   Query     → orderId = X AND createdAt > Y   (order history)
+  #   GSI-1     → customerId = X (all orders for a customer)
+  #   GSI-2     → status = X AND createdAt > Y   (orders by status)
+  # ============================================================
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    # DeletionPolicy: Retain keeps the table data even when the stack is deleted.
+    # In prod, always Retain — a stack delete would otherwise wipe all orders.
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub "${AppName}-${Stage}-orders"
+
+      # ── Billing mode ───────────────────────────────────────────
+      BillingMode: !Ref BillingMode
+      ProvisionedThroughput: !If
+        - IsProvisioned
+        - ReadCapacityUnits: !Ref ReadCapacityUnits
+          WriteCapacityUnits: !Ref WriteCapacityUnits
+        - !Ref AWS::NoValue
+
+      # ── Key schema ─────────────────────────────────────────────
+      # HASH (partition key): DynamoDB shards data by this value.
+      #   Choose high-cardinality keys to distribute load evenly.
+      # RANGE (sort key): optional; enables range queries and sorting
+      #   within a partition. Items are stored sorted by sort key.
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+        - AttributeName: createdAt
+          KeyType: RANGE
+
+      # AttributeDefinitions: ONLY define attributes used in key schemas
+      # (table or GSI/LSI keys). All other attributes are schemaless —
+      # you do NOT declare them here. DynamoDB is schema-on-write.
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S        # S = String | N = Number | B = Binary
+        - AttributeName: createdAt
+          AttributeType: S
+        - AttributeName: customerId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+
+      # ── Global Secondary Indexes (GSIs) ────────────────────────
+      # GSIs let you query on non-primary-key attributes.
+      # Each GSI has its own read/write capacity (provisioned mode) or
+      # shares the table capacity (on-demand mode).
+      # Max 20 GSIs per table.
+      GlobalSecondaryIndexes:
+
+        # GSI 1: Query all orders for a customer, newest first
+        # Access pattern: "give me all orders for customer X in the last 30 days"
+        - IndexName: customerId-index
+          KeySchema:
+            - AttributeName: customerId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            # ProjectionType:
+            #   ALL — copy all attributes to GSI (most flexible, highest cost)
+            #   KEYS_ONLY — only PK + SK + GSI keys (cheapest, limited data)
+            #   INCLUDE — specific attributes listed in NonKeyAttributes
+            ProjectionType: ALL
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: !Ref ReadCapacityUnits
+              WriteCapacityUnits: !Ref WriteCapacityUnits
+            - !Ref AWS::NoValue
+
+        # GSI 2: Query orders by status, sorted by creation time
+        # Access pattern: "give me all PENDING orders created today"
+        - IndexName: status-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            # Only project the fields this access pattern needs —
+            # reduces storage cost and read bandwidth on the GSI.
+            NonKeyAttributes:
+              - orderId
+              - customerId
+              - total
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: !Ref ReadCapacityUnits
+              WriteCapacityUnits: !Ref WriteCapacityUnits
+            - !Ref AWS::NoValue
+
+      # ── DynamoDB Streams ───────────────────────────────────────
+      # Streams record every item change (insert, modify, delete) in
+      # near-real-time. Used for: Lambda triggers, CDC pipelines,
+      # cross-region replication, audit trails, ElasticSearch sync.
+      #
+      # StreamViewType options:
+      #   NEW_IMAGE         — only the new item state after change
+      #   OLD_IMAGE         — only the old item state before change
+      #   NEW_AND_OLD_IMAGES — both (most useful, highest stream cost)
+      #   KEYS_ONLY         — only the PK/SK of the changed item
+      StreamSpecification:
+        StreamViewType: !If [UseStreams, NEW_AND_OLD_IMAGES, !Ref AWS::NoValue]
+
+      # ── TTL (Time-To-Live) ────────────────────────────────────
+      # When enabled, DynamoDB checks the TTL attribute on items.
+      # Items whose TTL value (Unix epoch seconds) is in the past
+      # are automatically deleted within ~48 hours. No WCU consumed.
+      # Great for: sessions, OTPs, temporary locks, rate limit windows.
+      TimeToLiveSpecification:
+        Enabled: !If [UseTTL, true, false]
+        AttributeName: expiresAt          # must be a Number (Unix epoch seconds)
+
+      # ── Point-in-Time Recovery (PITR) ─────────────────────────
+      # Creates continuous automatic backups of the table.
+      # Lets you restore to any exact second in the last 35 days.
+      # ~0.2 USD/GB/month extra. Always enable in production.
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [UsePITR, true, false]
+
+      # ── Encryption at rest ────────────────────────────────────
+      # AWS_OWNED_KEY: default, free, managed by AWS.
+      # AWS_MANAGED_KEY: AWS-managed KMS key in your account, audit trail.
+      # CUSTOMER_MANAGED_KEY: your own KMS key, full control, extra cost.
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS                      # KMS = AWS_MANAGED_KEY (default when SSEEnabled=true)
+        # KMSMasterKeyId: !Ref TableKMSKey   # uncomment for CUSTOMER_MANAGED_KEY
+
+      # ── Table Class ───────────────────────────────────────────
+      # STANDARD: default, optimised for frequent access.
+      # STANDARD_INFREQUENT_ACCESS: ~60% cheaper storage, higher read/write cost.
+      # Use STANDARD_IA for tables accessed < once a month per item.
+      TableClass: STANDARD
+
+      # ── Contributor Insights ──────────────────────────────────
+      # Identifies the most-accessed and throttled partition keys.
+      # Helpful for diagnosing "hot partition" issues.
+      # ~0.02 USD per million read/write events.
+      ContributorInsightsSpecification:
+        Enabled: !If [IsProd, true, false]
+
+      Tags:
+        - Key: Stage
+          Value: !Ref Stage
+        - Key: App
+          Value: !Ref AppName
+
+
+  # ============================================================
+  # 2. AUTO SCALING (PROVISIONED mode only)
+  # ============================================================
+  # Application Auto Scaling adjusts provisioned capacity
+  # based on consumed capacity percentage (TargetValue).
+  # Scales up fast, scales down gradually (15-minute cool-down).
+  # ============================================================
+
+  # ── Auto Scaling IAM Role ──────────────────────────────────
+  DynamoDBAutoScalingRole:
+    Type: AWS::IAM::Role
+    Condition: UseAutoScaling
+    Properties:
+      RoleName: !Sub "${AppName}-${Stage}-dynamodb-autoscaling-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: application-autoscaling.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/DynamoDBAutoscalingPolicy
+
+  # ── Read Capacity Scalable Target ─────────────────────────
+  ReadCapacityScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Condition: UseAutoScaling
+    Properties:
+      ServiceNamespace: dynamodb
+      ResourceId: !Sub "table/${OrdersTable}"
+      ScalableDimension: dynamodb:table:ReadCapacityUnits
+      MinCapacity: 1
+      MaxCapacity: 100
+      RoleARN: !GetAtt DynamoDBAutoScalingRole.Arn
+
+  ReadScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: UseAutoScaling
+    Properties:
+      PolicyName: !Sub "${AppName}-${Stage}-read-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ReadCapacityScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        # Scale up when consumed read capacity exceeds 70% of provisioned.
+        # Scale down when it drops to 70% for a sustained period.
+        TargetValue: 70.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBReadCapacityUtilization
+        ScaleInCooldown: 900              # wait 15 min before scaling down again
+        ScaleOutCooldown: 60              # scale up within 60 seconds of threshold breach
+
+  # ── Write Capacity Scalable Target ─────────────────────────
+  WriteCapacityScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Condition: UseAutoScaling
+    Properties:
+      ServiceNamespace: dynamodb
+      ResourceId: !Sub "table/${OrdersTable}"
+      ScalableDimension: dynamodb:table:WriteCapacityUnits
+      MinCapacity: 1
+      MaxCapacity: 100
+      RoleARN: !GetAtt DynamoDBAutoScalingRole.Arn
+
+  WriteScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: UseAutoScaling
+    Properties:
+      PolicyName: !Sub "${AppName}-${Stage}-write-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref WriteCapacityScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 70.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBWriteCapacityUtilization
+        ScaleInCooldown: 900
+        ScaleOutCooldown: 60
+
+
+  # ============================================================
+  # 3. CLOUDWATCH ALARMS
+  # ============================================================
+
+  # ── Alarm: read throttles ──────────────────────────────────
+  # Fires when read requests are being rejected due to capacity limits.
+  # In on-demand mode this is rare — indicates a hot partition.
+  # In provisioned mode — increase RCU or lower TargetValue.
+  ReadThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-dynamodb-read-throttles"
+      AlarmDescription: DynamoDB read requests are being throttled
+      Namespace: AWS/DynamoDB
+      MetricName: ReadThrottleEvents
+      Dimensions:
+        - Name: TableName
+          Value: !Ref OrdersTable
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: write throttles ─────────────────────────────────
+  WriteThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-dynamodb-write-throttles"
+      AlarmDescription: DynamoDB write requests are being throttled
+      Namespace: AWS/DynamoDB
+      MetricName: WriteThrottleEvents
+      Dimensions:
+        - Name: TableName
+          Value: !Ref OrdersTable
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: system errors (DynamoDB service errors) ─────────
+  # SystemErrors indicate an AWS-side problem, not your code.
+  # Any system error in production should trigger an investigation.
+  SystemErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-dynamodb-system-errors"
+      AlarmDescription: DynamoDB system errors detected
+      Namespace: AWS/DynamoDB
+      MetricName: SystemErrors
+      Dimensions:
+        - Name: TableName
+          Value: !Ref OrdersTable
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: !FindInMap [StageConfig, !Ref Stage, AlarmSystemErrorThreshold]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── Alarm: conditional check failures (optimistic locking) ─
+  # High ConditionalCheckFailedRequests means many concurrent writes
+  # are colliding — check your optimistic locking retry logic.
+  ConditionalCheckFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Stage}-dynamodb-conditional-failures"
+      AlarmDescription: High rate of DynamoDB conditional check failures — possible write contention
+      Namespace: AWS/DynamoDB
+      MetricName: ConditionalCheckFailedRequests
+      Dimensions:
+        - Name: TableName
+          Value: !Ref OrdersTable
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 50
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+
+# ==============================================================
+# OUTPUTS
+# ==============================================================
+Outputs:
+
+  TableName:
+    Description: DynamoDB table name
+    Value: !Ref OrdersTable
+    Export:
+      Name: !Sub "${AppName}-${Stage}-TableName"
+
+  TableArn:
+    Description: DynamoDB table ARN
+    Value: !GetAtt OrdersTable.Arn
+    Export:
+      Name: !Sub "${AppName}-${Stage}-TableArn"
+
+  StreamArn:
+    Description: DynamoDB Stream ARN (use as event source for Lambda)
+    Condition: UseStreams
+    Value: !GetAtt OrdersTable.StreamArn
+    Export:
+      Name: !Sub "${AppName}-${Stage}-StreamArn"

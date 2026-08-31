@@ -1,0 +1,798 @@
+# ==============================================================================
+# .gitlab-ci.yml — Deploy Serverless Lambda + Auto-Rollback on Failure
+# ==============================================================================
+#
+# SERVICE : service-name  (from serverless.yml)
+# RUNTIME : nodejs24.x
+# REGION  : ap-south-2
+#
+# ┌─────────────────────────────────────────────────────────┐
+# │  PIPELINE FLOW                                          │
+# │                                                         │
+# │  install → test → deploy ──success──► smoke-test        │
+# │                      │                    │             │
+# │                      │ fails         fails│             │
+# │                      └────────┬───────────┘             │
+# │                               ▼                         │
+# │                           rollback                      │
+# └─────────────────────────────────────────────────────────┘
+#
+# BRANCH → STAGE MAPPING:
+#   develop  →  dev     (auto-deploy on every push)
+#   main     →  staging (auto-deploy on every push)
+#   main     →  prod    (manual approval required)
+#
+# ROLLBACK STRATEGY (3 tiers, tried in order):
+#   1. serverless rollback --timestamp <prev-ts>   ← full stack restore
+#   2. aws lambda update-alias → previous version  ← code-only fallback
+#   3. aws cloudformation continue-update-rollback ← stuck stack recovery
+#
+# REQUIRED CI/CD VARIABLES  (GitLab → Settings → CI/CD → Variables)
+#   AWS_ACCESS_KEY_ID       IAM deployer access key ID
+#   AWS_SECRET_ACCESS_KEY   IAM deployer secret access key
+#   AWS_DEFAULT_REGION      ap-south-2
+#   SLACK_WEBHOOK_URL       (optional) Slack alert on failure/rollback
+# ==============================================================================
+
+
+# ── Runner image ───────────────────────────────────────────────────────────────
+# node:20-alpine matches the Lambda nodejs24.x lineage and keeps the image small.
+image: node:20-alpine
+
+
+# ── Stages ────────────────────────────────────────────────────────────────────
+stages:
+  - install     # npm ci — restore node_modules from cache
+  - test        # unit tests (if any)
+  - deploy      # serverless deploy — captures pre-deploy timestamp first
+  - verify      # smoke test against live endpoints
+  - rollback    # triggered automatically when deploy or verify fails
+
+
+# ── Global variables ──────────────────────────────────────────────────────────
+variables:
+  # Path to the Serverless binary installed locally (not global)
+  SLS: ./node_modules/.bin/serverless
+
+  # Suppress Serverless Framework telemetry and upgrade banners in CI
+  SLS_TELEMETRY_DISABLED: "1"
+  SLS_NOTIFICATIONS_MODE: "off"
+
+  # npm cache dir — persisted between jobs to speed up installs
+  npm_config_cache: $CI_PROJECT_DIR/.npm
+
+  # Directory where deploy.sh saves the rollback anchor timestamp
+  STATE_DIR: .deploy-state
+
+
+# ── node_modules cache ────────────────────────────────────────────────────────
+# Keyed on package-lock.json hash + branch name.
+# A lockfile change automatically busts the cache.
+.cache: &cache
+  cache:
+    key:
+      files:
+        - package-lock.json
+      prefix: node-$CI_COMMIT_REF_SLUG
+    paths:
+      - node_modules/
+      - .npm/
+    policy: pull          # jobs only pull — the install job pushes
+
+
+# ── AWS + npm bootstrap (reused by every job that needs AWS) ──────────────────
+.bootstrap: &bootstrap
+  before_script:
+    # Alpine does not ship aws-cli or bash by default
+    - apk add --no-cache bash curl aws-cli
+
+    # Confirm node_modules is present (pulled from cache)
+    - test -f "$SLS" || (echo "node_modules missing — run install stage first" && exit 1)
+
+    # Write AWS credentials from CI/CD variables into the runner's config
+    # Equivalent to: aws configure set ...
+    - aws configure set aws_access_key_id     "$AWS_ACCESS_KEY_ID"
+    - aws configure set aws_secret_access_key "$AWS_SECRET_ACCESS_KEY"
+    - aws configure set default.region        "$AWS_DEFAULT_REGION"
+
+    # Verify credentials are valid and print the IAM identity for the job log
+    - echo "=== AWS identity ===" && aws sts get-caller-identity
+
+
+# ── Slack notification helper ─────────────────────────────────────────────────
+# Usage inside a script block:  SLACK_MSG="..." SLACK_COLOR="danger" && notify_slack
+# Colors: good (green) | warning (yellow) | danger (red)
+.notify_slack: &notify_slack |
+  if [ -n "${SLACK_WEBHOOK_URL:-}" ]; then
+    curl -sf -X POST "$SLACK_WEBHOOK_URL" \
+      -H "Content-type: application/json" \
+      --data "{
+        \"attachments\": [{
+          \"color\":  \"${SLACK_COLOR:-warning}\",
+          \"title\":  \"Lambda CI — $CI_PROJECT_NAME\",
+          \"text\":   \"${SLACK_MSG}\",
+          \"fields\": [
+            {\"title\":\"Branch\",   \"value\":\"$CI_COMMIT_REF_NAME\",  \"short\":true},
+            {\"title\":\"Commit\",   \"value\":\"$CI_COMMIT_SHORT_SHA\", \"short\":true},
+            {\"title\":\"Stage\",    \"value\":\"${DEPLOY_STAGE}\",       \"short\":true},
+            {\"title\":\"Pipeline\", \"value\":\"$CI_PIPELINE_URL\",      \"short\":false}
+          ]
+        }]
+      }" || true
+  fi
+
+
+# ==============================================================================
+# STAGE 1 — INSTALL
+# ==============================================================================
+# Installs npm dependencies and writes them to the cache.
+# All subsequent jobs pull from this cache — no redundant installs.
+# ==============================================================================
+
+install:
+  stage: install
+  # Override cache policy to PUSH after install so other jobs can PULL
+  cache:
+    key:
+      files:
+        - package-lock.json
+      prefix: node-$CI_COMMIT_REF_SLUG
+    paths:
+      - node_modules/
+      - .npm/
+    policy: pull-push     # pull first, then push updated cache
+  before_script:
+    - apk add --no-cache bash
+  script:
+    - node --version && npm --version
+    # npm ci: clean install that respects package-lock.json exactly.
+    # Never use npm install in CI — it may silently upgrade packages.
+    - npm ci --prefer-offline
+    # Confirm the Serverless binary is available after install
+    - $SLS --version
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+/'
+
+
+# ==============================================================================
+# STAGE 2 — TEST
+# ==============================================================================
+# Run unit tests before deploying anything.
+# A failing test blocks the pipeline before any AWS resources are touched.
+# ==============================================================================
+
+test:
+  stage: test
+  <<: *cache
+  before_script:
+    - apk add --no-cache bash
+  script:
+    - echo "=== Running unit tests ==="
+    - npm test
+    # To add Jest coverage reporting, replace the line above with:
+    # - npm run test:coverage
+  # artifacts:
+  #   reports:
+  #     junit: test-results/junit.xml      # shows pass/fail in GitLab MR sidebar
+  #   paths:
+  #     - coverage/
+  #   expire_in: 7 days
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+/'
+
+
+# ==============================================================================
+# STAGE 3a — DEPLOY TO DEV
+# ==============================================================================
+# Runs automatically on every push to the 'develop' branch.
+# Captures the pre-deploy timestamp BEFORE deploying so rollback knows
+# exactly which previous version to restore if anything goes wrong.
+# ==============================================================================
+
+deploy:dev:
+  stage: deploy
+  <<: *cache
+  <<: *bootstrap
+  environment:
+    name: development
+    url: $DEV_API_URL        # set this variable in GitLab CI/CD settings
+  variables:
+    DEPLOY_STAGE: dev
+  script:
+    # ── Step A: capture the current (pre-deploy) deployment timestamp ─────────
+    # This timestamp becomes the rollback anchor — if the deploy succeeds and
+    # the smoke test later fails, we roll back TO this timestamp.
+    - |
+      echo "=== Capturing pre-deploy state ==="
+      mkdir -p $STATE_DIR
+
+      # List all existing deployments and take the most recent timestamp
+      PREV_TS=$($SLS deploy list --stage dev 2>/dev/null \
+        | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z' \
+        | sort -r | head -1 || echo "")
+
+      echo "Pre-deploy (rollback target): ${PREV_TS:-none — first deploy}"
+
+      # Write to state file so the rollback job can read it
+      cat > $STATE_DIR/dev-pre-deploy.json <<EOF
+      {
+        "stage":             "dev",
+        "rollbackTimestamp": "${PREV_TS}",
+        "capturedAt":        "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+        "commitSha":         "$CI_COMMIT_SHA",
+        "pipelineId":        "$CI_PIPELINE_ID"
+      }
+      EOF
+
+    # ── Step B: deploy ─────────────────────────────────────────────────────────
+    - echo "=== Deploying to dev ==="
+    - $SLS deploy --stage dev --verbose
+
+    # ── Step C: confirm Lambda functions are Active ───────────────────────────
+    - |
+      echo "=== Verifying Lambda function states ==="
+      SERVICE=$(grep -m1 '^service:' serverless.yml | awk '{print $2}' | tr -d "'\"")
+      FUNCTIONS=$(aws lambda list-functions \
+        --query "Functions[?starts_with(FunctionName,'${SERVICE}-dev')].FunctionName" \
+        --output text 2>/dev/null || echo "")
+
+      for FN in $FUNCTIONS; do
+        STATE=$(aws lambda get-function --function-name "$FN" \
+          --query "Configuration.State" --output text 2>/dev/null || echo "Unknown")
+        echo "  $FN → $STATE"
+        [ "$STATE" = "Active" ] || (echo "ERROR: $FN is not Active" && exit 1)
+      done
+
+    # ── Step D: save post-deploy timestamp (for next deploy's rollback anchor) ─
+    - |
+      NEW_TS=$($SLS deploy list --stage dev 2>/dev/null \
+        | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z' \
+        | sort -r | head -1 || echo "")
+      cat > $STATE_DIR/dev-last-success.json <<EOF
+      {
+        "stage":             "dev",
+        "status":            "success",
+        "deployedAt":        "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+        "commitSha":         "$CI_COMMIT_SHA",
+        "currentTimestamp":  "${NEW_TS}",
+        "rollbackTimestamp": "$(grep -o '"rollbackTimestamp": *"[^"]*"' $STATE_DIR/dev-pre-deploy.json | cut -d'"' -f4)"
+      }
+      EOF
+      echo "Deploy state saved. Current: ${NEW_TS}"
+
+  after_script:
+    # Notify Slack — runs even if the job fails
+    - |
+      if [ "$CI_JOB_STATUS" = "success" ]; then
+        SLACK_MSG="✅ *dev deploy succeeded* — $CI_COMMIT_SHORT_SHA: $CI_COMMIT_TITLE"
+        SLACK_COLOR="good"
+      else
+        SLACK_MSG="❌ *dev deploy FAILED* — $CI_COMMIT_SHORT_SHA — rollback will trigger"
+        SLACK_COLOR="danger"
+      fi
+    - *notify_slack
+
+  artifacts:
+    # Pass state files to the rollback job so it knows the target timestamp
+    paths:
+      - $STATE_DIR/
+    expire_in: 1 day
+  needs:
+    - job: test
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+  # allow_failure: false is the default — a failed deploy blocks all downstream jobs
+
+
+# ==============================================================================
+# STAGE 3b — DEPLOY TO STAGING
+# ==============================================================================
+# Runs automatically on every push to 'main'.
+# Same structure as deploy:dev — only the stage name differs.
+# ==============================================================================
+
+deploy:staging:
+  stage: deploy
+  <<: *cache
+  <<: *bootstrap
+  environment:
+    name: staging
+    url: $STAGING_API_URL
+  variables:
+    DEPLOY_STAGE: staging
+  script:
+    - |
+      echo "=== Capturing pre-deploy state ==="
+      mkdir -p $STATE_DIR
+      PREV_TS=$($SLS deploy list --stage staging 2>/dev/null \
+        | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z' \
+        | sort -r | head -1 || echo "")
+      cat > $STATE_DIR/staging-pre-deploy.json <<EOF
+      {
+        "stage": "staging", "rollbackTimestamp": "${PREV_TS}",
+        "capturedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+        "commitSha": "$CI_COMMIT_SHA", "pipelineId": "$CI_PIPELINE_ID"
+      }
+      EOF
+    - echo "=== Deploying to staging ==="
+    - $SLS deploy --stage staging --verbose
+    - |
+      SERVICE=$(grep -m1 '^service:' serverless.yml | awk '{print $2}' | tr -d "'\"")
+      FUNCTIONS=$(aws lambda list-functions \
+        --query "Functions[?starts_with(FunctionName,'${SERVICE}-staging')].FunctionName" \
+        --output text 2>/dev/null || echo "")
+      for FN in $FUNCTIONS; do
+        STATE=$(aws lambda get-function --function-name "$FN" \
+          --query "Configuration.State" --output text 2>/dev/null || echo "Unknown")
+        echo "  $FN → $STATE"
+        [ "$STATE" = "Active" ] || (echo "ERROR: $FN not Active" && exit 1)
+      done
+    - |
+      NEW_TS=$($SLS deploy list --stage staging 2>/dev/null \
+        | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z' \
+        | sort -r | head -1 || echo "")
+      cat > $STATE_DIR/staging-last-success.json <<EOF
+      {
+        "stage": "staging", "status": "success",
+        "deployedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "commitSha": "$CI_COMMIT_SHA",
+        "currentTimestamp": "${NEW_TS}",
+        "rollbackTimestamp": "$(grep -o '"rollbackTimestamp": *"[^"]*"' $STATE_DIR/staging-pre-deploy.json | cut -d'"' -f4)"
+      }
+      EOF
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" = "success" ]; then
+        SLACK_MSG="✅ *staging deploy succeeded* — $CI_COMMIT_SHORT_SHA"
+        SLACK_COLOR="good"
+      else
+        SLACK_MSG="❌ *staging deploy FAILED* — $CI_COMMIT_SHORT_SHA — rollback will trigger"
+        SLACK_COLOR="danger"
+      fi
+    - *notify_slack
+  artifacts:
+    paths:
+      - $STATE_DIR/
+    expire_in: 1 day
+  needs:
+    - job: test
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+
+# ==============================================================================
+# STAGE 3c — DEPLOY TO PRODUCTION  (manual approval required)
+# ==============================================================================
+# Requires a human to click ▶ in GitLab before it runs.
+# Only available from the 'main' branch or a version tag (v1.2.3).
+# ==============================================================================
+
+deploy:prod:
+  stage: deploy
+  <<: *cache
+  <<: *bootstrap
+  environment:
+    name: production
+    url: $PROD_API_URL
+  variables:
+    DEPLOY_STAGE: prod
+  script:
+    - |
+      echo "=== Capturing pre-deploy state ==="
+      mkdir -p $STATE_DIR
+      PREV_TS=$($SLS deploy list --stage prod 2>/dev/null \
+        | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z' \
+        | sort -r | head -1 || echo "")
+      cat > $STATE_DIR/prod-pre-deploy.json <<EOF
+      {
+        "stage": "prod", "rollbackTimestamp": "${PREV_TS}",
+        "capturedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+        "commitSha": "$CI_COMMIT_SHA", "pipelineId": "$CI_PIPELINE_ID"
+      }
+      EOF
+    - echo "=== Deploying to prod ==="
+    - $SLS deploy --stage prod --verbose
+    - |
+      SERVICE=$(grep -m1 '^service:' serverless.yml | awk '{print $2}' | tr -d "'\"")
+      FUNCTIONS=$(aws lambda list-functions \
+        --query "Functions[?starts_with(FunctionName,'${SERVICE}-prod')].FunctionName" \
+        --output text 2>/dev/null || echo "")
+      for FN in $FUNCTIONS; do
+        STATE=$(aws lambda get-function --function-name "$FN" \
+          --query "Configuration.State" --output text 2>/dev/null || echo "Unknown")
+        echo "  $FN → $STATE"
+        [ "$STATE" = "Active" ] || (echo "ERROR: $FN not Active" && exit 1)
+      done
+    - |
+      NEW_TS=$($SLS deploy list --stage prod 2>/dev/null \
+        | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z' \
+        | sort -r | head -1 || echo "")
+      cat > $STATE_DIR/prod-last-success.json <<EOF
+      {
+        "stage": "prod", "status": "success",
+        "deployedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "commitSha": "$CI_COMMIT_SHA",
+        "currentTimestamp": "${NEW_TS}",
+        "rollbackTimestamp": "$(grep -o '"rollbackTimestamp": *"[^"]*"' $STATE_DIR/prod-pre-deploy.json | cut -d'"' -f4)"
+      }
+      EOF
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" = "success" ]; then
+        SLACK_MSG="🚀 *PRODUCTION deploy succeeded* — $CI_COMMIT_SHORT_SHA: $CI_COMMIT_TITLE"
+        SLACK_COLOR="good"
+      else
+        SLACK_MSG="🔥 *PRODUCTION deploy FAILED* — $CI_COMMIT_SHORT_SHA — auto-rollback triggered"
+        SLACK_COLOR="danger"
+      fi
+    - *notify_slack
+  artifacts:
+    paths:
+      - $STATE_DIR/
+    expire_in: 7 days      # keep longer in prod — rollback window is 7 days
+  needs:
+    - job: test
+  rules:
+    # Manual gate: a human must approve before prod deploy runs
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+      allow_failure: false
+    - if: '$CI_COMMIT_TAG =~ /^v\d+/'
+      when: manual
+      allow_failure: false
+
+
+# ==============================================================================
+# STAGE 4 — SMOKE TESTS  (post-deploy verification)
+# ==============================================================================
+# Hits live API endpoints after each deploy to confirm the service is actually
+# responding correctly. Failure triggers the rollback job in the same stage.
+# ==============================================================================
+
+.smoke_test_script: &smoke_test_script
+  stage: verify
+  before_script:
+    - apk add --no-cache curl bash
+  script:
+    - echo "=== Smoke testing ${DEPLOY_STAGE} ==="
+    # Resolve the base API URL for this stage
+    - |
+      case "$DEPLOY_STAGE" in
+        dev)     BASE_URL="${DEV_API_URL:-}"     ;;
+        staging) BASE_URL="${STAGING_API_URL:-}" ;;
+        prod)    BASE_URL="${PROD_API_URL:-}"    ;;
+      esac
+
+      if [ -z "$BASE_URL" ]; then
+        echo "WARNING: No API URL set for stage '$DEPLOY_STAGE' — fetching from Serverless..."
+        BASE_URL=$($SLS info --stage "$DEPLOY_STAGE" 2>/dev/null \
+          | grep -oE 'https://[a-zA-Z0-9./-]+' | head -1 || echo "")
+      fi
+
+      if [ -z "$BASE_URL" ]; then
+        echo "WARNING: Cannot determine API URL — skipping smoke tests"
+        exit 0
+      fi
+
+      BASE_URL="${BASE_URL%/}"
+      echo "Testing: $BASE_URL"
+
+    # ── Test helper ───────────────────────────────────────────────────────────
+    - |
+      PASSED=0; FAILED=0
+      check() {
+        METHOD=$1; PATH=$2; EXPECTED=$3; DATA="${4:-}"
+        ARGS=(-sf -o /tmp/body.txt -w "%{http_code}" -X "$METHOD"
+              -H "Content-Type: application/json" --max-time 10)
+        [ -n "$DATA" ] && ARGS+=(--data "$DATA")
+        STATUS=$(curl "${ARGS[@]}" "${BASE_URL}${PATH}" 2>/dev/null || echo "000")
+        BODY=$(cat /tmp/body.txt 2>/dev/null || echo "")
+        if [ "$STATUS" = "$EXPECTED" ]; then
+          echo "  ✓ $METHOD $PATH → $STATUS"
+          PASSED=$((PASSED+1))
+        else
+          echo "  ✗ $METHOD $PATH → got $STATUS (expected $EXPECTED)"
+          echo "    body: ${BODY:0:120}"
+          FAILED=$((FAILED+1))
+        fi
+      }
+
+    # ── Tests — map these to your actual routes from serverless.yml ───────────
+    - |
+      # POST /v1/login
+      check POST /v1/login 200 '{"username":"smoke@test.com","password":"test"}'
+
+      # POST /v1/getPreSignedURL — expects a URL in the response
+      check POST /v1/getPreSignedURL 200
+
+      # POST /v1/pathParam/{param} — path parameter endpoint
+      check POST /v1/pathParam/healthcheck 200
+
+      # Unknown route should return 404
+      check GET /v1/route-does-not-exist 404
+
+    # ── Results ───────────────────────────────────────────────────────────────
+    - |
+      echo "Smoke tests: $PASSED passed, $FAILED failed"
+      [ "$FAILED" -eq 0 ] || exit 1
+
+
+smoke-test:dev:
+  <<: *smoke_test_script
+  variables:
+    DEPLOY_STAGE: dev
+  needs:
+    - job: deploy:dev
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+
+smoke-test:staging:
+  <<: *smoke_test_script
+  variables:
+    DEPLOY_STAGE: staging
+  needs:
+    - job: deploy:staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+smoke-test:prod:
+  <<: *smoke_test_script
+  variables:
+    DEPLOY_STAGE: prod
+  needs:
+    - job: deploy:prod
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+/'
+
+
+# ==============================================================================
+# STAGE 5 — ROLLBACK
+# ==============================================================================
+# Triggered automatically by `when: on_failure` when the deploy or smoke-test
+# job fails. Also available as a manual job on the 'main' branch for emergency
+# use by an operator.
+#
+# ROLLBACK SEQUENCE:
+#   1. Read rollbackTimestamp from .deploy-state/<stage>-pre-deploy.json
+#      (written by the deploy job BEFORE it ran serverless deploy)
+#   2. Run: serverless rollback --timestamp <ts>
+#      This restores the CloudFormation stack + Lambda zip from S3.
+#   3. If Serverless rollback fails, fall back to Lambda alias swap:
+#      Move the alias to the second-most-recent published version.
+#   4. Verify all Lambda functions are Active after rollback.
+#   5. Send Slack notification.
+# ==============================================================================
+
+.rollback_script: &rollback_script
+  stage: rollback
+  <<: *cache
+  <<: *bootstrap
+  script:
+    - echo "============================================"
+    - echo "  ROLLBACK TRIGGERED — stage: $DEPLOY_STAGE"
+    - echo "  Commit : $CI_COMMIT_SHORT_SHA"
+    - echo "  Pipeline: $CI_PIPELINE_URL"
+    - echo "============================================"
+
+    # ── Step 1: resolve the rollback target timestamp ─────────────────────────
+    - |
+      PRE_DEPLOY_FILE="$STATE_DIR/${DEPLOY_STAGE}-pre-deploy.json"
+      ROLLBACK_TS=""
+
+      if [ -f "$PRE_DEPLOY_FILE" ]; then
+        echo "Reading rollback timestamp from $PRE_DEPLOY_FILE ..."
+        ROLLBACK_TS=$(grep -o '"rollbackTimestamp": *"[^"]*"' "$PRE_DEPLOY_FILE" \
+          | cut -d'"' -f4 || echo "")
+        echo "  Rollback target: ${ROLLBACK_TS:-<not recorded>}"
+      fi
+
+      # Fallback: ask Serverless for the deployment list and pick second-most-recent
+      if [ -z "$ROLLBACK_TS" ]; then
+        echo "State file missing or timestamp not set — fetching deploy history..."
+        ALL_TS=$($SLS deploy list --stage "$DEPLOY_STAGE" 2>/dev/null \
+          | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z' \
+          | sort -r || echo "")
+
+        TS_COUNT=$(echo "$ALL_TS" | grep -c '.' || echo "0")
+        echo "  Found $TS_COUNT deployment(s)"
+
+        if [ "$TS_COUNT" -lt 2 ]; then
+          echo "ERROR: Only $TS_COUNT deployment(s) found — nothing to roll back to"
+          exit 1
+        fi
+
+        # Second line = the deployment BEFORE the one we just pushed
+        ROLLBACK_TS=$(echo "$ALL_TS" | sed -n '2p')
+        echo "  Auto-selected rollback target: $ROLLBACK_TS"
+      fi
+
+    # ── Step 2: execute Serverless rollback (Tier 1 — full stack restore) ─────
+    - |
+      echo ""
+      echo "=== Tier 1: serverless rollback --timestamp $ROLLBACK_TS ==="
+      ROLLBACK_OK=false
+
+      if $SLS rollback --stage "$DEPLOY_STAGE" --timestamp "$ROLLBACK_TS" --verbose; then
+        echo "✓ Serverless rollback succeeded"
+        ROLLBACK_OK=true
+      else
+        echo "✗ Serverless rollback failed — trying Tier 2 (Lambda alias swap)"
+      fi
+
+    # ── Step 3: Tier 2 fallback — swap Lambda alias to previous version ────────
+    # Only runs if Tier 1 failed.
+    # This restores Lambda CODE only — does not restore infra (API GW, IAM, etc.)
+    - |
+      if [ "$ROLLBACK_OK" = "false" ]; then
+        echo ""
+        echo "=== Tier 2: Lambda alias rollback ==="
+
+        SERVICE=$(grep -m1 '^service:' serverless.yml | awk '{print $2}' | tr -d "'\"")
+        FUNCTIONS=$(aws lambda list-functions \
+          --query "Functions[?starts_with(FunctionName,'${SERVICE}-${DEPLOY_STAGE}')].FunctionName" \
+          --output text 2>/dev/null || echo "")
+
+        if [ -z "$FUNCTIONS" ]; then
+          echo "ERROR: No Lambda functions found — cannot perform Tier 2 rollback"
+          exit 1
+        fi
+
+        ALIAS="$DEPLOY_STAGE"
+        T2_FAILURES=0
+
+        for FN in $FUNCTIONS; do
+          echo "  → $FN"
+
+          # Get the version the alias currently points to
+          CURRENT_VERSION=$(aws lambda get-alias \
+            --function-name "$FN" --name "$ALIAS" \
+            --query "FunctionVersion" --output text 2>/dev/null || echo "")
+
+          # Get all published versions sorted newest-first; pick first != current
+          PREV_VERSION=$(aws lambda list-versions-by-function \
+            --function-name "$FN" \
+            --query "reverse(sort_by(Versions[?Version!='\$LATEST'], &LastModified))[*].Version" \
+            --output text 2>/dev/null \
+            | tr '\t' '\n' | grep -v "^${CURRENT_VERSION}$" | head -1 || echo "")
+
+          if [ -z "$PREV_VERSION" ]; then
+            echo "    WARNING: No previous version found for $FN — skipping"
+            T2_FAILURES=$((T2_FAILURES+1))
+            continue
+          fi
+
+          echo "    alias '$ALIAS': $CURRENT_VERSION → $PREV_VERSION"
+          aws lambda update-alias \
+            --function-name "$FN" --name "$ALIAS" \
+            --function-version "$PREV_VERSION" \
+            --description "Auto-rolled back by pipeline $CI_PIPELINE_ID" > /dev/null
+
+          # Wait for the alias update to propagate before checking state
+          aws lambda wait function-updated --function-name "$FN" 2>/dev/null || true
+          echo "    ✓ done"
+        done
+
+        [ "$T2_FAILURES" -eq 0 ] && ROLLBACK_OK=true \
+          || echo "WARNING: $T2_FAILURES function(s) could not be rolled back via alias"
+      fi
+
+    # ── Step 4: verify Lambda functions are Active after rollback ─────────────
+    - |
+      echo ""
+      echo "=== Verifying Lambda states after rollback ==="
+
+      # Wait briefly for Lambda state machine to settle
+      sleep 10
+
+      SERVICE=$(grep -m1 '^service:' serverless.yml | awk '{print $2}' | tr -d "'\"")
+      FUNCTIONS=$(aws lambda list-functions \
+        --query "Functions[?starts_with(FunctionName,'${SERVICE}-${DEPLOY_STAGE}')].FunctionName" \
+        --output text 2>/dev/null || echo "")
+
+      VERIFY_FAILURES=0
+      for FN in $FUNCTIONS; do
+        STATE=$(aws lambda get-function --function-name "$FN" \
+          --query "Configuration.State" --output text 2>/dev/null || echo "Unknown")
+        UPDATE=$(aws lambda get-function --function-name "$FN" \
+          --query "Configuration.LastUpdateStatus" --output text 2>/dev/null || echo "Unknown")
+        if [ "$STATE" = "Active" ]; then
+          echo "  ✓ $FN → $STATE ($UPDATE)"
+        else
+          echo "  ✗ $FN → $STATE ($UPDATE)"
+          VERIFY_FAILURES=$((VERIFY_FAILURES+1))
+        fi
+      done
+
+      if [ "$VERIFY_FAILURES" -gt 0 ]; then
+        echo "ERROR: $VERIFY_FAILURES function(s) unhealthy after rollback — manual action needed"
+        exit 1
+      fi
+
+    # ── Step 5: update state file to reflect rolled-back status ───────────────
+    - |
+      mkdir -p $STATE_DIR
+      cat > $STATE_DIR/${DEPLOY_STAGE}-last-success.json <<EOF
+      {
+        "stage":         "$DEPLOY_STAGE",
+        "status":        "rolled-back",
+        "rolledBackAt":  "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+        "rolledBackTo":  "$ROLLBACK_TS",
+        "commitSha":     "$CI_COMMIT_SHA",
+        "pipelineId":    "$CI_PIPELINE_ID",
+        "triggeredBy":   "${GITLAB_USER_LOGIN:-ci-auto}"
+      }
+      EOF
+
+    - echo "✓ Rollback complete for stage '$DEPLOY_STAGE'"
+
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" = "success" ]; then
+        SLACK_MSG="⏪ *Rollback SUCCEEDED* on \`$DEPLOY_STAGE\` | $CI_COMMIT_SHORT_SHA"
+        SLACK_COLOR="warning"
+      else
+        SLACK_MSG="🔥 *Rollback FAILED* on \`$DEPLOY_STAGE\` — MANUAL ACTION REQUIRED | $CI_PIPELINE_URL"
+        SLACK_COLOR="danger"
+      fi
+    - *notify_slack
+
+  artifacts:
+    paths:
+      - $STATE_DIR/
+    expire_in: 7 days
+    when: always    # save even when rollback job itself fails (for debugging)
+
+
+# ── Auto-rollback: triggered when deploy:dev OR smoke-test:dev fails ──────────
+rollback:dev:
+  <<: *rollback_script
+  variables:
+    DEPLOY_STAGE: dev
+  needs:
+    - job: deploy:dev          # needs the artifact containing the pre-deploy state file
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+      when: on_failure         # ← this is the key: runs ONLY when a prior job fails
+
+
+# ── Auto-rollback: triggered when deploy:staging OR smoke-test:staging fails ──
+rollback:staging:
+  <<: *rollback_script
+  variables:
+    DEPLOY_STAGE: staging
+  needs:
+    - job: deploy:staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_failure
+
+
+# ── Auto-rollback: triggered when deploy:prod fails ───────────────────────────
+rollback:prod:auto:
+  <<: *rollback_script
+  variables:
+    DEPLOY_STAGE: prod
+  needs:
+    - job: deploy:prod
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_failure
+    - if: '$CI_COMMIT_TAG =~ /^v\d+/'
+      when: on_failure
+
+
+# ── Manual rollback: operator clicks ▶ in GitLab UI to rollback prod ─────────
+# Use this when you discover an issue AFTER the smoke test passed.
+# Set the ROLLBACK_STAGE variable in the pipeline run dialog to target a stage.
+rollback:manual:
+  <<: *rollback_script
+  variables:
+    DEPLOY_STAGE: prod          # override via GitLab UI → Run Pipeline → ROLLBACK_STAGE=dev
+  needs: []                     # no upstream dependency — can run standalone
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual              # ← only runs when a human clicks the ▶ button
+      allow_failure: true
